@@ -1,0 +1,167 @@
+/// Host path helpers shared by the config, library, store and HTTP layers.
+namespace openshelf
+
+pub fn path_join(base: str, child: str) -> str {
+    to_slash(std.path.join_in(std.path.host_flavor(), base, child))
+}
+
+pub fn path_parent(p: str) -> str fails { std.NotFound } {
+    to_slash(std.path.parent_in(std.path.host_flavor(), p)?)
+}
+
+pub fn path_file_name(p: str) -> str fails { std.NotFound } {
+    std.path.file_name_in(std.path.host_flavor(), p)?
+}
+
+pub fn path_file_name_or(p: str, fallback: str) -> str {
+    try {
+        std.path.file_name_in(std.path.host_flavor(), p)?
+    } catch {
+        std.NotFound {} => fallback.clone(),
+    }
+}
+
+pub fn path_normalize(p: str) -> str {
+    to_slash(std.path.normalize_in(std.path.host_flavor(), p))
+}
+
+pub fn path_is_abs(p: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), p)
+}
+
+/// Lexical absolute path (no symlink resolution), like Node's `path.resolve`.
+pub fn path_abs(cwd: str, p: str) -> str {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_abs_in(flavor, p) {
+        to_slash(std.path.normalize_in(flavor, p))
+    } else if p.len() == 0 {
+        to_slash(std.path.normalize_in(flavor, cwd))
+    } else {
+        to_slash(std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, p)))
+    }
+}
+
+pub fn path_relative(base: str, p: str) -> str {
+    std.path.relative_in(std.path.host_flavor(), base, p)
+}
+
+/// Lowercased extension including the dot (".mp4"), or "" when there is none.
+pub fn path_ext_lower(p: str) -> str {
+    let name: str = path_file_name_or(p, p)
+    let dot: u64 = 0
+    let found: bool = false
+    let bytes: [u8] = name
+    for i in 0..bytes.len() {
+        if bytes[i] == '.' {
+            dot = i
+            found = true
+        }
+    }
+    if !found || dot == 0 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() - dot)
+    for i in dot..bytes.len() {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Forward-slash form of a native path.
+pub fn to_slash(p: str) -> str {
+    let bytes: [u8] = p
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        out.push_byte(if c == '\\' { '/' } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Native-separator form of a forward-slash path.
+pub fn from_slash(p: str) -> str {
+    let bytes: [u8] = p
+    let sep: u8 = if std.path.host_flavor() is .Windows { '\\' } else { '/' }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        out.push_byte(if c == '/' { sep } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn is_windows_host() -> bool {
+    std.path.host_flavor() is .Windows
+}
+
+/// Root id: absolute path with forward slashes, lowercased on Windows.
+pub fn root_id_for(abs: str) -> str {
+    let s: str = to_slash(abs)
+    if is_windows_host() { ascii_lower(s) } else { s }
+}
+
+pub fn basename_or(abs: str) -> str {
+    let name: str = path_file_name_or(abs, "")
+    if name.len() > 0 { name } else { abs.clone() }
+}
+
+pub fn join_slash(base: str, child: str) -> str {
+    if base.len() == 0 { return child.clone() }
+    if base.ends_with("/") { return std.text.concat(base, child) }
+    std.text.concat(std.text.concat(base, "/"), child)
+}
+
+pub fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let a: [u8] = s
+    let b: [u8] = prefix
+    for i in 0..b.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+pub fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let x: [u8] = a
+    let y: [u8] = b
+    for i in 0..x.len() {
+        if ascii_lower_byte(x[i]) != ascii_lower_byte(y[i]) { return false }
+    }
+    true
+}
+
+test "path helpers normalise separators and extensions" {
+    assert path_ext_lower("C:/Media/Movies/Clip.MP4") == ".mp4"
+    assert path_ext_lower("C:/Media/Movies/README") == ""
+    assert path_ext_lower("C:/Media/Movies/.hidden") == ""
+    assert to_slash("C:\\Media\\Movies") == "C:/Media/Movies"
+    assert ascii_lower("AbC.MP4") == "abc.mp4"
+    assert basename_or("C:/Media/Movies") == "Movies"
+    assert join_slash("a", "b") == "a/b"
+    assert eq_ci("C:/Media", "c:/media")
+    assert starts_with_ci("C:/Media/Movies", "c:/media/")
+}

@@ -1,0 +1,10 @@
+namespace openshelf
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("openshelf\n")?
+}
+
+test "package loads" {
+    let n: u64 = 1
+    assert n + 1 == 2
+}

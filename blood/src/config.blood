@@ -1,0 +1,285 @@
+/// CLI / environment / JSON config-file parsing for OpenShelf.
+/// Precedence: flags > config file > environment > defaults.
+namespace openshelf
+
+pub struct Root {
+    pub id: str,
+    pub path: str,
+    pub name: str,
+}
+
+pub struct EnvVars {
+    pub host: Option<str> = .None,
+    pub port: Option<str> = .None,
+    pub config: Option<str> = .None,
+    pub cache_ttl: Option<str> = .None,
+    pub store: Option<str> = .None,
+    pub data: Option<str> = .None,
+    pub thumbs: Option<str> = .None,
+    pub upnp: Option<str> = .None,
+    pub localappdata: Option<str> = .None,
+    pub xdg_cache_home: Option<str> = .None,
+    pub home: Option<str> = .None,
+}
+
+pub struct Config {
+    pub host: str,
+    pub port: u16,
+    pub roots: Vec<Root>,
+    pub config_file: Option<str>,
+    pub cache_ttl_ms: u64,
+    pub store_file: str,
+    pub data_dir: str,
+    pub thumbs_dir: str,
+    pub thumbs_dir_explicit: bool,
+    pub upnp: bool,
+    pub help: bool,
+}
+
+pub fn ato_root(cwd: str, p: str) -> Root {
+    let abs: str = path_abs(cwd, p)
+    Root { id: root_id_for(abs), path: abs, name: basename_or(abs) }
+}
+
+pub fn parse_port_or(s: str, fallback: u16) -> u16 {
+    let n: u64 = try { std.num.parse_u64(s.trim())? } catch {
+        std.Malformed {} => fallback.to_u64(),
+        std.Overflow {} => fallback.to_u64(),
+    }
+    if n > 65535 { fallback } else { n.to_u16() }
+}
+
+pub fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.trim())? } catch {
+        std.Malformed {} => fallback,
+        std.Overflow {} => fallback,
+    }
+}
+
+fn env_non_empty(move v: Option<str>) -> Option<str> {
+    match move v {
+        .Some(s) => if s.len() > 0 { .Some(s) } else { .None },
+        .None => .None,
+    }
+}
+
+/// The config-file path named by `--config` or `OSHELF_CONFIG`, if any.
+pub fn config_path_from(argv: [str], move env: EnvVars) -> Option<str> {
+    let out: Option<str> = env_non_empty(env.config.clone())
+    let i: u64 = 0
+    while i < argv.len() {
+        if argv[i] == "--config" && i + 1 < argv.len() {
+            out = .Some(argv[i + 1].clone())
+            i += 1
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn default_thumbs_dir(move env: EnvVars) -> str {
+    let home: str = env_non_empty(env.home) ?? ""
+    if is_windows_host() {
+        let base: str = env_non_empty(env.localappdata) ?? path_join(path_join(home, "AppData"), "Local")
+        path_join(path_join(base, "OpenShelf"), "thumbs")
+    } else {
+        let base: str = env_non_empty(env.xdg_cache_home) ?? path_join(home, ".cache")
+        path_join(path_join(base, "OpenShelf"), "thumbs")
+    }
+}
+
+pub fn parse_config(argv: [str], move env: EnvVars, cwd: str, config_text: Option<str>) -> Config fails { std.Malformed, std.json.Bad } {
+    let host: str = env_non_empty(env.host.clone()) ?? "0.0.0.0"
+    let port: u16 = match env_non_empty(env.port.clone()) {
+        .Some(s) => parse_port_or(s, 8090u16),
+        .None => 8090u16,
+    }
+    let cache_ttl_ms: u64 = match env_non_empty(env.cache_ttl.clone()) {
+        .Some(s) => parse_u64_or(s, 30000u64),
+        .None => 30000u64,
+    }
+    let store_file: str = env_non_empty(env.store.clone()) ?? "sortstore.json"
+    let data_dir: Option<str> = env_non_empty(env.data.clone())
+    let thumbs_dir: Option<str> = env_non_empty(env.thumbs.clone())
+    let upnp: bool = match env_non_empty(env.upnp.clone()) {
+        .Some(s) => !(s == "off" || s == "0"),
+        .None => true,
+    }
+    let config_file: Option<str> = env_non_empty(env.config.clone())
+    let roots: Vec<Root> = Vec.new()
+    let help: bool = false
+
+    if config_text is .Some(text) {
+        let c: std.json.Cursor = std.json.Cursor.new(text)
+        if c.opt_str("host")? is .Some(v) { host = v }
+        if c.opt_u64("port")? is .Some(v) {
+            if v <= 65535 { port = v.to_u16() }
+        }
+        if c.opt_u64("cacheTtlMs")? is .Some(v) { cache_ttl_ms = v }
+        if c.opt_str("storeFile")? is .Some(v) { store_file = v }
+        if c.opt_str("dataDir")? is .Some(v) { data_dir = .Some(v) }
+        if c.opt_str("thumbsDir")? is .Some(v) { thumbs_dir = .Some(v) }
+        if c.opt_bool("upnp")? is .Some(v) { upnp = v }
+        if c.opt_field("roots")? is .Some(rc0) {
+            let rc = rc0
+            let more: bool = true
+            while more {
+                match rc.next_elem()? {
+                    .Some(el) => {
+                        if el.kind()? is .Str {
+                            roots.push(ato_root(cwd, el.as_str()?))
+                        } else if el.kind()? is .Object {
+                            let p: str = el.opt_str("path")? ?? ""
+                            if p.len() > 0 {
+                                let abs: str = path_abs(cwd, p)
+                                let id: str = el.opt_str("id")? ?? root_id_for(abs)
+                                let name: str = el.opt_str("name")? ?? basename_or(abs)
+                                roots.push(Root { id, path: abs, name })
+                            }
+                        }
+                    },
+                    .None => { more = false },
+                }
+            }
+        }
+    }
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let f: str = argv[i]
+        if f == "--port" {
+            if i + 1 < argv.len() { port = parse_port_or(argv[i + 1], port); i += 1 }
+        } else if f == "--host" {
+            if i + 1 < argv.len() { host = argv[i + 1].clone(); i += 1 }
+        } else if f == "--root" {
+            if i + 1 < argv.len() { roots.push(ato_root(cwd, argv[i + 1])); i += 1 }
+        } else if f == "--cache-ttl" {
+            if i + 1 < argv.len() { cache_ttl_ms = parse_u64_or(argv[i + 1], cache_ttl_ms); i += 1 }
+        } else if f == "--store" {
+            if i + 1 < argv.len() { store_file = argv[i + 1].clone(); i += 1 }
+        } else if f == "--data-dir" {
+            if i + 1 < argv.len() { data_dir = .Some(argv[i + 1].clone()); i += 1 }
+        } else if f == "--thumbs-dir" {
+            if i + 1 < argv.len() { thumbs_dir = .Some(argv[i + 1].clone()); i += 1 }
+        } else if f == "--config" {
+            if i + 1 < argv.len() { config_file = .Some(argv[i + 1].clone()); i += 1 }
+        } else if f == "-h" || f == "--help" {
+            help = true
+        }
+        i += 1
+    }
+
+    let resolved_data_dir: str = match data_dir {
+        .Some(d) => path_abs(cwd, d),
+        .None => path_parent(path_abs(cwd, store_file)) ?? cwd.clone(),
+    }
+    if store_file.len() == 0 {
+        store_file = path_abs(cwd, path_join(resolved_data_dir, "sortstore.json"))
+    }
+    let thumbs_explicit: bool = thumbs_dir is .Some(_)
+    let resolved_thumbs: str = match thumbs_dir {
+        .Some(d) => path_abs(cwd, d),
+        .None => default_thumbs_dir(env),
+    }
+    if roots.len() == 0 && !help {
+        roots.push(ato_root(cwd, cwd))
+    }
+
+    Config {
+        host,
+        port,
+        roots,
+        config_file,
+        cache_ttl_ms,
+        store_file,
+        data_dir: resolved_data_dir,
+        thumbs_dir: resolved_thumbs,
+        thumbs_dir_explicit: thumbs_explicit,
+        upnp,
+        help,
+    }
+}
+
+pub fn help_text() -> str {
+    """
+OpenShelf — self-hosted media server (no transcoding, optional thumbnail cache)
+
+Usage: openshelf [flags]
+
+  --root <path>     Add a library root folder (repeatable; required in v1)
+  --port <n>        HTTP port              (default 8090, env OSHELF_PORT)
+  --host <addr>     Bind address           (default 0.0.0.0, env OSHELF_HOST)
+  --config <file>   JSON config file with keys: host, port, roots, cacheTtlMs,
+                    storeFile, dataDir, thumbsDir
+  --cache-ttl <ms>  Directory cache lifetime (default 30000)
+  --store <file>    Sort-preference store file (default sortstore.json)
+  --data-dir <dir>  Directory for runtime files (default: store's dir)
+  --thumbs-dir <dir> Thumbnail cache folder (default: per-user cache dir)
+  -h, --help        Show this help
+
+Example:
+  openshelf --root "C:/Media/Movies" --root "C:/Media/Music" --port 8090
+"""
+}
+
+test "config defaults and flag precedence" {
+    let env = EnvVars {}
+    let cfg = parse_config([], move env, "C:/work", .None)?
+    assert cfg.host == "0.0.0.0"
+    assert cfg.port == 8090
+    assert cfg.cache_ttl_ms == 30000
+    assert cfg.store_file == "sortstore.json"
+    assert cfg.data_dir == "C:/work"
+    assert cfg.upnp
+    assert cfg.roots.len() == 1
+    assert cfg.roots[0].path == "C:/work"
+    assert cfg.roots[0].name == "work"
+}
+
+test "config file overrides env and flags override the file" {
+    let env = EnvVars { host: .Some("127.0.0.1"), port: .Some("7000"), upnp: .Some("off") }
+    let text = r#"{"host":"10.0.0.2","port":7100,"roots":["C:/media","C:/music"],"cacheTtlMs":5000,"storeFile":"C:/data/store.json","thumbsDir":"C:/thumbs","upnp":true}"#
+    let cfg = parse_config(["--port", "7200", "--root", "D:/extra"], move env, "C:/work", .Some(text))?
+    assert cfg.host == "10.0.0.2"
+    assert cfg.port == 7200
+    assert cfg.cache_ttl_ms == 5000
+    assert cfg.store_file == "C:/data/store.json"
+    assert cfg.data_dir == "C:/data"
+    assert cfg.thumbs_dir == "C:/thumbs"
+    assert cfg.thumbs_dir_explicit
+    assert cfg.upnp
+    assert cfg.roots.len() == 3
+    assert cfg.roots[0].path == "C:/media"
+    assert cfg.roots[1].path == "C:/music"
+    assert cfg.roots[2].path == "D:/extra"
+    assert cfg.roots[0].id == root_id_for("C:/media")
+}
+
+test "config file object roots keep their name" {
+    let env = EnvVars {}
+    let text = r#"{"roots":[{"path":"C:/media/movies","name":"Movies"}]}"#
+    let cfg = parse_config([], move env, "C:/work", .Some(text))?
+    assert cfg.roots.len() == 1
+    assert cfg.roots[0].name == "Movies"
+    assert cfg.roots[0].path == "C:/media/movies"
+}
+
+test "thumbs dir defaults to the per-user cache folder" {
+    let env = EnvVars { localappdata: .Some("C:/Users/ada/AppData/Local"), home: .Some("C:/Users/ada") }
+    let cfg = parse_config([], move env, "C:/work", .None)?
+    assert !cfg.thumbs_dir_explicit
+    if is_windows_host() {
+        assert cfg.thumbs_dir == "C:/Users/ada/AppData/Local/OpenShelf/thumbs"
+    } else {
+        assert cfg.thumbs_dir == "C:/Users/ada/.cache/OpenShelf/thumbs"
+    }
+}
+
+test "config path comes from env or flag" {
+    let env = EnvVars { config: .Some("a.json") }
+    assert config_path_from([], move env) == .Some("a.json")
+    let env2 = EnvVars {}
+    assert config_path_from(["--config", "b.json"], move env2) == .Some("b.json")
+    let env3 = EnvVars {}
+    assert config_path_from([], move env3) == .None
+}

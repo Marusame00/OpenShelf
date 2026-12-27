@@ -1,0 +1,17 @@
+/// OpenShelf in Blood — a full-parity port of the Node.js OpenShelf media server.
+/// pkg/http's TLS and cryptography are early pre-alpha and unaudited; this build is LAN-only.
+Package {
+    name: "openshelf"
+    version: "1.2.0"
+    entry: "openshelf.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
