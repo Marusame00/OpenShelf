@@ -1,0 +1,1062 @@
+/// Per-folder sort persistence: JS-compatible sortstore.json, canonical
+/// folder keys, ancestor inheritance, orphan adoption and atomic flush.
+namespace openshelf
+
+pub struct SortPref {
+    pub key: Option<str>,
+    pub dir: Option<str>,
+    pub manual_order: Option<Vec<str>>,
+    pub added: Map<str, i64>,
+    pub has_added: bool,
+    pub children_hash: Option<str>,
+    pub extra: Vec<(str, str)>,
+}
+
+pub fn SortPref.new() -> SortPref {
+    SortPref {
+        key: .None,
+        dir: .None,
+        manual_order: .None,
+        added: Map.new<str, i64>(),
+        has_added: false,
+        children_hash: .None,
+        extra: Vec.new(),
+    }
+}
+
+pub struct SortPatch {
+    pub key: Option<Option<str>> = .None,
+    pub dir: Option<str> = .None,
+    pub manual_order: Option<Vec<str>> = .None,
+}
+
+pub struct Effective {
+    pub pref: SortPref,
+    pub origin: str,
+    pub folder: bool,
+}
+
+pub struct SortStore {
+    pub file: str,
+    pub default_key: str,
+    pub default_dir: str,
+    pub default_extra: Vec<(str, str)>,
+    pub folders: Map<str, SortPref>,
+    pub folder_order: Vec<str>,
+    pub roots: Vec<str>,
+    pub thumbs_enabled: bool,
+    pub thumbs_max_mb: u64,
+    pub settings_extra: Vec<(str, str)>,
+}
+
+pub fn SortStore.new(file: str) -> SortStore {
+    SortStore {
+        file: file.clone(),
+        default_key: "name",
+        default_dir: "asc",
+        default_extra: Vec.new(),
+        folders: Map.new<str, SortPref>(),
+        folder_order: Vec.new(),
+        roots: Vec.new(),
+        thumbs_enabled: true,
+        thumbs_max_mb: 300,
+        settings_extra: Vec.new(),
+    }
+}
+
+fn split_slash(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bytes: [u8] = s
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '/' {
+            out.push(std.text.from_utf8_lossy(bytes[start..i]))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(std.text.from_utf8_lossy(bytes[start..bytes.len()]))
+    out
+}
+
+/// Folder keys from deepest to shallowest, ending with the drive/volume root.
+pub fn ancestors(key: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let parts: Vec<str> = split_slash(key)
+    if parts.len() <= 1 { return out }
+    let i: i64 = parts.len().to_i64() - 1
+    while i >= 1 {
+        let joined: str = parts[0].clone()
+        let k: u64 = 1
+        while k < i.to_u64() {
+            joined = std.text.concat(joined, "/")
+            joined = std.text.concat(joined, parts[k].clone())
+            k += 1
+        }
+        out.push(joined)
+        i -= 1
+    }
+    out
+}
+
+fn utf16_units(s: str) -> Vec<u16> {
+    let bytes: [u8] = s
+    let out: Vec<u16> = Vec.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        let cp: u32 = 0
+        let n: u64 = 1
+        if b < 0x80 {
+            cp = b.to_u32()
+        } else if (b & 0xE0) == 0xC0 {
+            cp = (b & 0x1F).to_u32()
+            n = 2
+        } else if (b & 0xF0) == 0xE0 {
+            cp = (b & 0x0F).to_u32()
+            n = 3
+        } else if (b & 0xF8) == 0xF0 {
+            cp = (b & 0x07).to_u32()
+            n = 4
+        } else {
+            cp = 0xFFFD
+        }
+        if i + n > bytes.len() {
+            cp = 0xFFFD
+            n = bytes.len() - i
+        } else {
+            let k: u64 = 1
+            while k < n {
+                cp = (cp << 6) | (bytes[i + k] & 0x3F).to_u32()
+                k += 1
+            }
+        }
+        if cp >= 0x10000 {
+            let v: u32 = cp - 0x10000
+            out.push((0xD800 + (v >> 10)).to_u16())
+            out.push((0xDC00 + (v & 0x3FF)).to_u16())
+        } else {
+            out.push(cp.to_u16())
+        }
+        i += n
+    }
+    out
+}
+
+fn utf16_less(a: Vec<u16>, b: Vec<u16>) -> bool {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
+fn to_base36(v: u64) -> str {
+    if v == 0 { return "0" }
+    let digits: [u8] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z']
+    let buf: Vec<u8> = Vec.new()
+    let x: u64 = v
+    while x > 0 {
+        buf.push(digits[x % 36])
+        x = x / 36
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: i64 = buf.len().to_i64() - 1
+    while i >= 0 {
+        out.push(buf[i.to_u64()])
+        i -= 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Cheap content-insensitive fingerprint of a folder's entry names: djb2 over
+/// the sorted names joined by NUL, as an unsigned 32-bit value in base 36.
+pub fn name_hash(names: [str]) -> str {
+    let keys: Vec<Vec<u16>> = Vec.new()
+    for i in 0..names.len() {
+        keys.push(utf16_units(names[i]))
+    }
+    let j: u64 = 1
+    while j < keys.len() {
+        let cur: Vec<u16> = keys[j].clone()
+        let k: i64 = j.to_i64() - 1
+        while k >= 0 && utf16_less(cur, keys[k.to_u64()]) {
+            keys[(k + 1).to_u64()] = keys[k.to_u64()].clone()
+            k -= 1
+        }
+        keys[(k + 1).to_u64()] = cur
+        j += 1
+    }
+    let h: u64 = 5381
+    for i in 0..keys.len() {
+        if i > 0 { h = ((h * 33) ^ 0) & 0xFFFFFFFF }
+        let u: Vec<u16> = keys[i].clone()
+        for k in 0..u.len() {
+            h = ((h * 33) ^ u[k].to_u64()) & 0x100000000 - 1
+        }
+    }
+    to_base36(h)
+}
+
+/// Canonical store key: realpath, forward slashes, lowercased on Windows.
+pub fn canonical(cwd: str, abs_path: str) -> str needs { std.sys.Fs } {
+    let resolved: str = try { std.sys.Fs.resolve(abs_path)? } catch {
+        std.sys.IoError { .. } => path_abs(cwd, abs_path),
+    }
+    root_id_for(resolved)
+}
+
+fn exists_key(key: str) -> bool needs { std.sys.Fs } {
+    let p: str = from_slash(key)
+    try { std.sys.Fs.exists(p)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    std.text.from_utf8_lossy(c.raw()?)
+}
+
+fn parse_pref(c: std.json.Cursor) -> SortPref fails { std.json.Bad } {
+    let p: SortPref = SortPref.new()
+    let it = c
+    let more: bool = true
+    while more {
+        match it.next_field()? {
+            .Some(f) => {
+                let k: str = f.key_str()?
+                if k == "key" {
+                    if f.value.kind()? is .Str { p.key = .Some(f.value.as_str()?) }
+                } else if k == "dir" {
+                    if f.value.kind()? is .Str { p.dir = .Some(f.value.as_str()?) }
+                } else if k == "manualOrder" {
+                    if f.value.kind()? is .Array {
+                        let arr: Vec<str> = Vec.new()
+                        let ai = f.value
+                        let amore: bool = true
+                        while amore {
+                            match ai.next_elem()? {
+                                .Some(el) => if el.kind()? is .Str { arr.push(el.as_str()?) },
+                                .None => { amore = false },
+                            }
+                        }
+                        p.manual_order = .Some(arr)
+                    }
+                } else if k == "added" {
+                    if f.value.kind()? is .Object {
+                        p.has_added = true
+                        let ai = f.value
+                        let amore: bool = true
+                        while amore {
+                            match ai.next_field()? {
+                                .Some(af) => {
+                                    let n: str = af.key_str()?
+                                    if af.value.kind()? is .Number { p.added.put(n, af.value.as_i64()?) }
+                                },
+                                .None => { amore = false },
+                            }
+                        }
+                    }
+                } else if k == "childrenHash" {
+                    if f.value.kind()? is .Str { p.children_hash = .Some(f.value.as_str()?) }
+                } else {
+                    p.extra.push((k, raw_text(f.value)?))
+                }
+            },
+            .None => { more = false },
+        }
+    }
+    p
+}
+
+fn parse_store(file: str, text: str) -> Option<SortStore> {
+    let c: std.json.Cursor = std.json.Cursor.new(text)
+    let out: Option<SortStore> = try {
+        if !(c.kind()? is .Object) { return .None }
+        let version_ok: bool = false
+        let folders_c: Option<std.json.Cursor> = .None
+        let default_c: Option<std.json.Cursor> = .None
+        let roots_c: Option<std.json.Cursor> = .None
+        let settings_c: Option<std.json.Cursor> = .None
+        let it = c
+        let more: bool = true
+        while more {
+            match it.next_field()? {
+                .Some(f) => {
+                    let k: str = f.key_str()?
+                    if k == "version" {
+                        if f.value.kind()? is .Number { version_ok = f.value.as_i64()? == 1 }
+                    } else if k == "folders" {
+                        if f.value.kind()? is .Object { folders_c = .Some(f.value) }
+                    } else if k == "defaultSort" {
+                        if f.value.kind()? is .Object { default_c = .Some(f.value) }
+                    } else if k == "roots" {
+                        if f.value.kind()? is .Array { roots_c = .Some(f.value) }
+                    } else if k == "settings" {
+                        if f.value.kind()? is .Object { settings_c = .Some(f.value) }
+                    }
+                },
+                .None => { more = false },
+            }
+        }
+        if !version_ok { return .None }
+        if folders_c is .None { return .None }
+        let store: SortStore = SortStore.new(file.clone())
+        if default_c is .Some(dc) {
+            let di = dc
+            let dmore: bool = true
+            while dmore {
+                match di.next_field()? {
+                    .Some(f) => {
+                        let k: str = f.key_str()?
+                        if k == "key" {
+                            if f.value.kind()? is .Str { store.default_key = f.value.as_str()? }
+                        } else if k == "dir" {
+                            if f.value.kind()? is .Str { store.default_dir = f.value.as_str()? }
+                        } else {
+                            store.default_extra.push((k, raw_text(f.value)?))
+                        }
+                    },
+                    .None => { dmore = false },
+                }
+            }
+        }
+        if folders_c is .Some(fc) {
+            let fi = fc
+            let fmore: bool = true
+            while fmore {
+                match fi.next_field()? {
+                    .Some(f) => {
+                        let k: str = f.key_str()?
+                        if f.value.kind()? is .Object {
+                            let p: SortPref = parse_pref(f.value)?
+                            store.set_folder(k, p)
+                        }
+                    },
+                    .None => { fmore = false },
+                }
+            }
+        }
+        if roots_c is .Some(rc) {
+            let ri = rc
+            let rmore: bool = true
+            while rmore {
+                match ri.next_elem()? {
+                    .Some(el) => store.roots.push(raw_text(el)?),
+                    .None => { rmore = false },
+                }
+            }
+        }
+        if settings_c is .Some(sc) {
+            let si = sc
+            let smore: bool = true
+            while smore {
+                match si.next_field()? {
+                    .Some(f) => {
+                        let k: str = f.key_str()?
+                        if k == "thumbsEnabled" {
+                            if f.value.kind()? is .Bool { store.thumbs_enabled = f.value.as_bool()? }
+                        } else if k == "thumbsMaxMb" {
+                            if f.value.kind()? is .Number { store.thumbs_max_mb = f.value.as_u64()? }
+                        } else {
+                            store.settings_extra.push((k, raw_text(f.value)?))
+                        }
+                    },
+                    .None => { smore = false },
+                }
+            }
+        }
+        .Some(store)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    out
+}
+
+fn backup_quiet(file: str) -> () needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(file)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if bytes is .Some(b) {
+        let bak: str = std.text.concat(file, ".bak")
+        let _ = try { std.sys.Fs.write(bak, b)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+/// Load the store; a missing or corrupt file yields defaults (a corrupt one is
+/// backed up to `<file>.bak` first).
+pub fn load(file: str) -> SortStore needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(file)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is std.sys.IoKind.NotFound) { backup_quiet(file.clone()) }
+            .None
+        },
+        std.Malformed { .. } => {
+            backup_quiet(file.clone())
+            .None
+        },
+    }
+    match text {
+        .Some(t) => match parse_store(file.clone(), t) {
+            .Some(s) => s,
+            .None => {
+                backup_quiet(file.clone())
+                SortStore.new(file)
+            },
+        },
+        .None => SortStore.new(file),
+    }
+}
+
+fn write_pref(mut w: JsonWriter, p: SortPref) {
+    w.begin_obj()
+    if p.key is .Some(k) {
+        w.key("key")
+        w.str_val(k.clone())
+    }
+    if p.dir is .Some(d) {
+        w.key("dir")
+        w.str_val(d.clone())
+    }
+    if p.manual_order is .Some(order) {
+        w.key("manualOrder")
+        w.begin_arr()
+        for i in 0..order.len() {
+            w.str_val(order[i].clone())
+        }
+        w.end_arr()
+    }
+    if p.has_added || p.added.len() > 0 {
+        w.key("added")
+        w.begin_obj()
+        let ks: Vec<str> = p.added.keys()
+        for i in 0..ks.len() {
+            w.key(ks[i].clone())
+            w.i64_val(p.added.get_str(ks[i].clone()) ?? 0)
+        }
+        w.end_obj()
+    }
+    if p.children_hash is .Some(h) {
+        w.key("childrenHash")
+        w.str_val(h.clone())
+    }
+    for i in 0..p.extra.len() {
+        w.key(p.extra[i].0.clone())
+        w.raw_val(p.extra[i].1.clone())
+    }
+    w.end_obj()
+}
+
+pub fn to_json(store: SortStore) -> str {
+    let w = jw_new()
+    w.begin_obj()
+    w.key("version")
+    w.u64_val(1)
+    w.key("defaultSort")
+    w.begin_obj()
+    w.key("key")
+    w.str_val(store.default_key.clone())
+    w.key("dir")
+    w.str_val(store.default_dir.clone())
+    for i in 0..store.default_extra.len() {
+        w.key(store.default_extra[i].0.clone())
+        w.raw_val(store.default_extra[i].1.clone())
+    }
+    w.end_obj()
+    w.key("folders")
+    w.begin_obj()
+    for i in 0..store.folder_order.len() {
+        let k: str = store.folder_order[i].clone()
+        let pref: SortPref = store.folders.lookup_str(k.clone()) ?? SortPref.new()
+        w.key(k.clone())
+        write_pref(mut w, pref)
+    }
+    w.end_obj()
+    w.key("roots")
+    w.begin_arr()
+    for i in 0..store.roots.len() {
+        w.raw_val(store.roots[i].clone())
+    }
+    w.end_arr()
+    w.key("settings")
+    w.begin_obj()
+    w.key("thumbsEnabled")
+    w.bool_val(store.thumbs_enabled)
+    w.key("thumbsMaxMb")
+    w.u64_val(store.thumbs_max_mb)
+    for i in 0..store.settings_extra.len() {
+        w.key(store.settings_extra[i].0.clone())
+        w.raw_val(store.settings_extra[i].1.clone())
+    }
+    w.end_obj()
+    w.end_obj()
+    w.finish()
+}
+
+pub fn SortStore.set_folder(mut store: SortStore, key: str, pref: SortPref) {
+    if !store.folders.contains_str(key) {
+        store.folder_order.push(key.clone())
+    }
+    let _ = store.folders.put(key.clone(), pref.clone())
+}
+
+pub fn SortStore.remove_folder(mut store: SortStore, key: str) {
+    let _ = store.folders.remove(key.clone())
+    let next: Vec<str> = Vec.new()
+    for i in 0..store.folder_order.len() {
+        if store.folder_order[i] != key {
+            next.push(store.folder_order[i].clone())
+        }
+    }
+    store.folder_order = next
+}
+
+/// Atomic write: temp file + rename.
+pub fn SortStore.flush(store: SortStore) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = path_parent(store.file) ?? ""
+    if parent.len() > 0 {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let tmp: str = std.text.concat(store.file.clone(), ".tmp")
+    let text: str = to_json(store)
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push_bytes(text)
+    std.sys.Fs.write(tmp, bytes)?
+    std.sys.Fs.rename(tmp, store.file)?
+}
+
+fn SortStore.adopt(mut store: SortStore, cwd: str, key: str, cur_names: Option<[str]>) -> Option<SortPref> needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new()
+    let have: bool = false
+    if cur_names is .Some(ns) {
+        if ns.len() > 0 {
+            for i in 0..ns.len() {
+                names.push(ns[i].clone())
+            }
+            have = true
+        }
+    }
+    if !have {
+        let listing: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(from_slash(key))? } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        for i in 0..listing.len() {
+            names.push(listing[i].name.clone())
+        }
+    }
+    let hash: str = name_hash(names.view_of())
+    let scanned: u64 = 0
+    let idx: u64 = 0
+    while idx < store.folder_order.len() {
+        let old_key: str = store.folder_order[idx].clone()
+        scanned += 1
+        if scanned > 500 { break }
+        idx += 1
+        if old_key == key { continue }
+        let pref_opt: Option<SortPref> = store.folders.lookup_str(old_key.clone())
+        if pref_opt is .None { continue }
+        let pref: SortPref = pref_opt ?? SortPref.new()
+        if pref.children_hash is .None { continue }
+        let h: str = pref.children_hash ?? ""
+        if h != hash { continue }
+        if exists_key(old_key.clone()) { continue }
+        let moved: SortPref = pref.clone()
+        moved.children_hash = .Some(hash.clone())
+        store.set_folder(key.clone(), moved)
+        store.remove_folder(old_key)
+        let _ = try { store.flush()?; true } catch { std.sys.IoError { .. } => false }
+        return .Some(pref)
+    }
+    .None
+}
+
+/// Effective pref for a folder: its own choice, or null when it falls back
+/// to the global default. Runs orphan adoption when the folder is unknown.
+pub fn SortStore.lookup(mut store: SortStore, cwd: str, abs_path: str) -> Option<SortPref> needs { std.sys.Fs } {
+    let key: str = canonical(cwd, abs_path)
+    let pref: Option<SortPref> = store.folders.lookup_str(key.clone())
+    let found: Option<SortPref> = match pref {
+        .Some(p) => .Some(p),
+        .None => store.adopt(cwd, key, .None),
+    }
+    match found {
+        .Some(p) => {
+            let ok: bool = false
+            if p.key is .Some(k) {
+                if k.len() > 0 { ok = true }
+            }
+            if ok { .Some(p) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+/// Raw folder entry (manualOrder / added access).
+pub fn SortStore.get(store: SortStore, cwd: str, abs_path: str) -> Option<SortPref> needs { std.sys.Fs } {
+    let key: str = canonical(cwd, abs_path)
+    store.folders.lookup_str(key)
+}
+
+/// Effective sort for a folder, walking up the tree:
+/// own pref -> parent's pref -> ... -> global default.
+pub fn SortStore.effective(mut store: SortStore, cwd: str, abs_path: str, cur_names: Option<[str]>) -> Effective needs { std.sys.Fs } {
+    let key: str = canonical(cwd, abs_path)
+    let chain: Vec<str> = ancestors(key)
+    let dirs: Vec<str> = Vec.new()
+    dirs.push(key.clone())
+    for i in 0..chain.len() {
+        dirs.push(chain[i].clone())
+    }
+    for i in 0..dirs.len() {
+        let dir: str = dirs[i].clone()
+        let pref: Option<SortPref> = store.folders.lookup_str(dir.clone())
+        let resolved: Option<SortPref> = if i == 0 && pref is .None {
+            store.adopt(cwd, key.clone(), cur_names)
+        } else {
+            pref
+        }
+        if resolved is .Some(p) {
+            let ok: bool = false
+            if p.key is .Some(k) {
+                if k.len() > 0 { ok = true }
+            }
+            if ok {
+                return Effective { pref: p, origin: dir.clone(), folder: i == 0 }
+            }
+        }
+    }
+    let def: SortPref = SortPref.new()
+    def.key = .Some(store.default_key.clone())
+    def.dir = .Some(store.default_dir.clone())
+    Effective { pref: def, origin: "", folder: false }
+}
+
+/// Merge a pref. `key: null` clears the folder's choice (use default).
+pub fn SortStore.set(mut store: SortStore, cwd: str, abs_path: str, patch: SortPatch) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key: str = canonical(cwd, abs_path)
+    let cur: SortPref = store.folders.lookup_str(key.clone()) ?? SortPref.new()
+    let next: SortPref = cur.clone()
+    let key_cleared: bool = false
+    if patch.key is .Some(kv) {
+        match kv {
+            .Some(k) => next.key = .Some(k.clone()),
+            .None => {
+                next.key = .None
+                key_cleared = true
+            },
+        }
+    }
+    if patch.dir is .Some(d) { next.dir = .Some(d.clone()) }
+    if patch.manual_order is .Some(mo) { next.manual_order = .Some(mo.clone()) }
+    let has_key: bool = false
+    if next.key is .Some(k) {
+        if k.len() > 0 { has_key = true }
+    }
+    let has_manual: bool = next.manual_order is .Some(_)
+    if key_cleared || (!has_key && !has_manual) {
+        store.remove_folder(key)
+    } else {
+        store.set_folder(key, next)
+    }
+    store.flush()?
+}
+
+/// Forget every pref for a folder.
+pub fn SortStore.clear(mut store: SortStore, cwd: str, abs_path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let key: str = canonical(cwd, abs_path)
+    store.remove_folder(key)
+    store.flush()?
+}
+
+pub fn SortStore.set_default(mut store: SortStore, key: str, dir: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.default_key = key.clone()
+    store.default_dir = dir.clone()
+    store.flush()?
+}
+
+pub fn SortStore.set_settings(mut store: SortStore, thumbs_enabled: bool, thumbs_max_mb: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.thumbs_enabled = thumbs_enabled
+    store.thumbs_max_mb = thumbs_max_mb
+    store.flush()?
+}
+
+pub fn SortStore.get_roots(store: SortStore) -> Vec<str> {
+    store.roots.clone()
+}
+
+pub fn SortStore.add_root(mut store: SortStore, raw: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    store.roots.push(raw.clone())
+    store.flush()?
+}
+
+fn root_id_of(raw: str) -> Option<str> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    if c.kind()? is .Object { return c.opt_str("id")? }
+    .None
+}
+
+pub fn SortStore.remove_root(mut store: SortStore, id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: bool = false
+    let next: Vec<str> = Vec.new()
+    for i in 0..store.roots.len() {
+        let raw: str = store.roots[i].clone()
+        let rid: Option<str> = try { root_id_of(raw.clone())? } catch { std.json.Bad { .. } => .None }
+        let matches: bool = false
+        if rid is .Some(v) {
+            if v == id { matches = true }
+        }
+        if !found && matches {
+            found = true
+        } else {
+            next.push(raw)
+        }
+    }
+    if !found { return false }
+    store.roots = next
+    store.flush()?
+    true
+}
+
+/// Record first-seen timestamps for new entries + a children hash used for
+/// rename adoption.
+pub fn SortStore.record_added(mut store: SortStore, cwd: str, abs_path: str, names: [str]) -> () needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let key: str = canonical(cwd, abs_path)
+    let existed: bool = store.folders.contains_str(key.clone())
+    let pref: SortPref = store.folders.lookup_str(key.clone()) ?? SortPref.new()
+    let next: SortPref = pref.clone()
+    let now: i64 = std.time.wall_ns() / 1000000
+    let changed: bool = !existed
+    for i in 0..names.len() {
+        let n: str = names[i].clone()
+        if !next.added.contains_str(n.clone()) {
+            next.added.put(n, now)
+            changed = true
+        }
+    }
+    next.has_added = true
+    next.children_hash = .Some(name_hash(names))
+    store.set_folder(key, next)
+    if changed { store.flush()? }
+}
+
+test "name hash matches the JS djb2 base36 output" {
+    let empty: [str] = []
+    assert name_hash(empty) == "45h"
+    let ab: [str] = ["a.mp4", "b.mp4"]
+    let ba: [str] = ["b.mp4", "a.mp4"]
+    assert name_hash(ab) == "10rm6au"
+    assert name_hash(ba) == "10rm6au"
+    let mixed: [str] = ["a2.mp4", "a10.mp4", "B.mp4"]
+    assert name_hash(mixed) == "1je8o4z"
+    let uni: [str] = ["café.mp4", "日本語.mkv", "😀.mp4"]
+    assert name_hash(uni) == "15le49o"
+    let dirs: [str] = ["Movies", "Music", "z.txt"]
+    assert name_hash(dirs) == "g05537"
+}
+
+test "ancestors walk from deepest to the volume root" {
+    let a: Vec<str> = ancestors("c:/media/movies")
+    assert a.len() == 2
+    assert a[0] == "c:/media"
+    assert a[1] == "c:"
+    let b: Vec<str> = ancestors("c:/a/b/c")
+    assert b.len() == 3
+    assert b[0] == "c:/a/b"
+    assert b[1] == "c:/a"
+    assert b[2] == "c:"
+    assert ancestors("c:").len() == 0
+    assert ancestors("/media").len() == 1
+}
+
+test "canonical keys use forward slashes and lowercase on windows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let k: str = canonical("C:/work", "C:\\work\\Sub\\Clip.mp4")
+        if is_windows_host() {
+            assert k == "c:/work/sub/clip.mp4"
+        } else {
+            assert k == "C:/work/Sub/Clip.mp4"
+        }
+    }
+}
+
+test "store round trips through json and disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("store")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file: str = std.test.TempDir.join(dir, "sortstore.json")?
+
+        let store: SortStore = SortStore.new(file.clone())
+        store.default_key = "size"
+        store.default_dir = "desc"
+        store.default_extra.push(("extraDefault", "{\"a\":1}"))
+        let p: SortPref = SortPref.new()
+        p.key = .Some("manual")
+        p.dir = .Some("asc")
+        let order: Vec<str> = Vec.new()
+        order.push("b.mkv")
+        order.push("a.mkv")
+        p.manual_order = .Some(order)
+        p.has_added = true
+        p.added.put("a.mkv", 1735000000123)
+        p.added.put("b.mkv", 1735000000999)
+        p.children_hash = .Some("10rm6au")
+        p.extra.push(("custom", "[1,2]"))
+        store.set_folder("c:/media/movies", p)
+        store.roots.push("{\"id\":\"c:/media\",\"path\":\"C:/Media\",\"name\":\"Media\"}")
+        store.thumbs_enabled = false
+        store.thumbs_max_mb = 120
+        store.settings_extra.push(("theme", "\"dark\""))
+        store.flush()?
+
+        let text: str = std.sys.Fs.read_text(file)?
+        assert text.len() > 0
+        assert !exists_key(std.text.concat(file.clone(), ".tmp"))
+
+        let loaded: SortStore = load(file.clone())
+        assert loaded.default_key == "size"
+        assert loaded.default_dir == "desc"
+        assert loaded.default_extra.len() == 1
+        assert loaded.default_extra[0].0 == "extraDefault"
+        assert loaded.default_extra[0].1 == "{\"a\":1}"
+        assert loaded.thumbs_enabled == false
+        assert loaded.thumbs_max_mb == 120
+        assert loaded.settings_extra.len() == 1
+        assert loaded.settings_extra[0].0 == "theme"
+        assert loaded.settings_extra[0].1 == "\"dark\""
+        assert loaded.roots.len() == 1
+        assert loaded.roots[0] == "{\"id\":\"c:/media\",\"path\":\"C:/Media\",\"name\":\"Media\"}"
+        assert loaded.folder_order.len() == 1
+        assert loaded.folder_order[0] == "c:/media/movies"
+        let lp: SortPref = loaded.folders.lookup_str("c:/media/movies") ?? SortPref.new()
+        assert lp.key == .Some("manual")
+        assert lp.dir == .Some("asc")
+        assert lp.manual_order is .Some(_)
+        let lo: Vec<str> = lp.manual_order ?? Vec.new()
+        assert lo.len() == 2
+        assert lo[0] == "b.mkv"
+        assert lo[1] == "a.mkv"
+        assert lp.added.lookup_str("a.mkv") == .Some(1735000000123)
+        assert lp.added.lookup_str("b.mkv") == .Some(1735000000999)
+        assert lp.children_hash == .Some("10rm6au")
+        assert lp.extra.len() == 1
+        assert lp.extra[0].0 == "custom"
+        assert lp.extra[0].1 == "[1,2]"
+        assert to_json(loaded) == to_json(store)
+    }
+}
+
+test "load reads a JS-format fixture and falls back on corrupt files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("fixture")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file: str = std.test.TempDir.join(dir, "sortstore.json")?
+        let fixture: str = "{\n \"version\": 1,\n \"defaultSort\": {\n  \"key\": \"name\",\n  \"dir\": \"asc\"\n },\n \"folders\": {\n  \"c:/media/movies\": {\n   \"key\": \"size\",\n   \"dir\": \"desc\",\n   \"manualOrder\": [\n    \"a.mkv\",\n    \"b.mkv\"\n   ],\n   \"added\": {\n    \"a.mkv\": 1234567890000\n   },\n   \"childrenHash\": \"g05537\"\n  }\n },\n \"roots\": [],\n \"settings\": {\n  \"thumbsEnabled\": true,\n  \"thumbsMaxMb\": 300\n }\n}"
+        let bytes: Vec<u8> = Vec.new()
+        bytes.push_bytes(fixture)
+        std.sys.Fs.write(file.clone(), bytes)?
+
+        let store: SortStore = load(file.clone())
+        assert store.default_key == "name"
+        assert store.default_dir == "asc"
+        assert store.thumbs_enabled
+        assert store.thumbs_max_mb == 300
+        assert store.folder_order.len() == 1
+        let p: SortPref = store.folders.lookup_str("c:/media/movies") ?? SortPref.new()
+        assert p.key == .Some("size")
+        assert p.dir == .Some("desc")
+        let order: Vec<str> = p.manual_order ?? Vec.new()
+        assert order.len() == 2
+        assert order[0] == "a.mkv"
+        assert order[1] == "b.mkv"
+        assert p.added.lookup_str("a.mkv") == .Some(1234567890000)
+        assert p.children_hash == .Some("g05537")
+
+        let bad: str = std.test.TempDir.join(dir, "bad.json")?
+        let bad_bytes: Vec<u8> = Vec.new()
+        bad_bytes.push_bytes("{not json")
+        std.sys.Fs.write(bad.clone(), bad_bytes)?
+        let fresh: SortStore = load(bad.clone())
+        assert fresh.folder_order.len() == 0
+        assert fresh.default_key == "name"
+        assert exists_key(std.text.concat(bad.clone(), ".bak"))
+
+        let wrong_version: str = std.test.TempDir.join(dir, "v2.json")?
+        let v2: Vec<u8> = Vec.new()
+        v2.push_bytes("{\"version\":2,\"folders\":{}}")
+        std.sys.Fs.write(wrong_version.clone(), v2)?
+        let v2_store: SortStore = load(wrong_version.clone())
+        assert v2_store.folder_order.len() == 0
+        assert exists_key(std.text.concat(wrong_version.clone(), ".bak"))
+
+        let missing: str = std.test.TempDir.join(dir, "missing.json")?
+        let m: SortStore = load(missing)
+        assert m.default_key == "name"
+        assert m.thumbs_enabled
+    }
+}
+
+test "inheritance walks ancestors and set clears" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("inherit")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base: str = dir.path()
+        let parent: str = std.test.TempDir.join(dir, "Media")?
+        let child: str = std.test.TempDir.join(dir, "Media/Movies")?
+        std.sys.Fs.make_dir_all(child.clone())?
+        let file: str = std.test.TempDir.join(dir, "store.json")?
+
+        let store: SortStore = SortStore.new(file.clone())
+        let patch: SortPatch = SortPatch { key: .Some(.Some("size")), dir: .Some("desc") }
+        store.set(base.clone(), parent.clone(), patch)?
+
+        let eff_child: Effective = store.effective(base.clone(), child.clone(), .None)
+        assert eff_child.origin == canonical(base.clone(), parent.clone())
+        assert !eff_child.folder
+        assert eff_child.pref.key == .Some("size")
+        assert eff_child.pref.dir == .Some("desc")
+
+        let eff_parent: Effective = store.effective(base.clone(), parent.clone(), .None)
+        assert eff_parent.folder
+        assert eff_parent.origin == canonical(base.clone(), parent.clone())
+
+        let own: SortPatch = SortPatch { key: .Some(.Some("name")), dir: .Some("asc") }
+        store.set(base.clone(), child.clone(), own)?
+        let eff_own: Effective = store.effective(base.clone(), child.clone(), .None)
+        assert eff_own.folder
+        assert eff_own.origin == canonical(base.clone(), child.clone())
+        assert eff_own.pref.key == .Some("name")
+
+        let cleared: SortPatch = SortPatch { key: .Some(.None) }
+        store.set(base.clone(), child.clone(), cleared)?
+        let eff_back: Effective = store.effective(base.clone(), child.clone(), .None)
+        assert !eff_back.folder
+        assert eff_back.origin == canonical(base.clone(), parent.clone())
+
+        let eff_default: Effective = store.effective(base.clone(), base.clone(), .None)
+        assert eff_default.origin == ""
+        assert !eff_default.folder
+        assert eff_default.pref.key == .Some("name")
+
+        store.clear(base.clone(), parent.clone())?
+        let eff_none: Effective = store.effective(base.clone(), child.clone(), .None)
+        assert eff_none.origin == ""
+
+        let manual_patch: SortPatch = SortPatch { manual_order: .Some(Vec.new()) }
+        store.set(base.clone(), parent.clone(), manual_patch)?
+        assert store.get(base.clone(), parent.clone()) is .Some(_)
+        store.set_default("mtime", "desc")?
+        let reloaded: SortStore = load(file.clone())
+        assert reloaded.default_key == "mtime"
+        assert reloaded.default_dir == "desc"
+    }
+}
+
+test "orphan adoption follows a renamed folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("adopt")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base: str = dir.path()
+        let old_dir: str = std.test.TempDir.join(dir, "Old")?
+        let new_dir: str = std.test.TempDir.join(dir, "New")?
+        std.sys.Fs.make_dir_all(old_dir.clone())?
+        let f1: str = std.test.TempDir.join(dir, "Old/a.mp4")?
+        let f2: str = std.test.TempDir.join(dir, "Old/b.mp4")?
+        std.sys.Fs.write(f1, Vec.filled<u8>(4, 1))?
+        std.sys.Fs.write(f2, Vec.filled<u8>(4, 2))?
+        let file: str = std.test.TempDir.join(dir, "store.json")?
+
+        let store: SortStore = SortStore.new(file.clone())
+        let names: [str] = ["a.mp4", "b.mp4"]
+        store.record_added(base.clone(), old_dir.clone(), names)?
+        let old_key: str = canonical(base.clone(), old_dir.clone())
+        let old_pref: SortPref = store.get(base.clone(), old_dir.clone()) ?? SortPref.new()
+        assert old_pref.children_hash == .Some("10rm6au")
+        assert old_pref.added.len() == 2
+
+        let patch: SortPatch = SortPatch { key: .Some(.Some("size")), dir: .Some("desc") }
+        store.set(base.clone(), old_dir.clone(), patch)?
+        std.sys.Fs.rename(old_dir.clone(), new_dir.clone())?
+
+        let eff: Effective = store.effective(base.clone(), new_dir.clone(), .Some(names))
+        let new_key: str = canonical(base.clone(), new_dir.clone())
+        assert eff.folder
+        assert eff.origin == new_key
+        assert eff.pref.key == .Some("size")
+        assert eff.pref.dir == .Some("desc")
+        assert eff.pref.added.len() == 2
+        assert eff.pref.children_hash == .Some("10rm6au")
+        assert !store.folders.contains_str(old_key.clone())
+        assert store.folders.contains_str(new_key.clone())
+
+        let reloaded: SortStore = load(file.clone())
+        assert reloaded.folders.contains_str(new_key)
+        assert !reloaded.folders.contains_str(old_key)
+    }
+}
+
+test "orphan adoption stops after 500 scanned folders" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("cap")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base: str = dir.path()
+        let target: str = std.test.TempDir.join(dir, "Target")?
+        std.sys.Fs.make_dir_all(target.clone())?
+        let file: str = std.test.TempDir.join(dir, "store.json")?
+
+        let store: SortStore = SortStore.new(file.clone())
+        let i: u64 = 0
+        while i < 500 {
+            let p: SortPref = SortPref.new()
+            p.key = .Some("size")
+            p.children_hash = .Some("other")
+            store.set_folder(std.text.concat("c:/gone/", std.text.show(i)), p)
+            i += 1
+        }
+        let candidate: SortPref = SortPref.new()
+        candidate.key = .Some("size")
+        candidate.children_hash = .Some("45h")
+        store.set_folder("c:/gone/candidate", candidate)
+        let eff: Effective = store.effective(base.clone(), target.clone(), .None)
+        assert eff.origin == ""
+        assert store.folders.contains_str("c:/gone/candidate")
+
+        let store2: SortStore = SortStore.new(file.clone())
+        let j: u64 = 0
+        while j < 499 {
+            let p: SortPref = SortPref.new()
+            p.key = .Some("size")
+            p.children_hash = .Some("other")
+            store2.set_folder(std.text.concat("c:/gone/", std.text.show(j)), p)
+            j += 1
+        }
+        let candidate2: SortPref = SortPref.new()
+        candidate2.key = .Some("size")
+        candidate2.children_hash = .Some("45h")
+        store2.set_folder("c:/gone/candidate", candidate2)
+        let eff2: Effective = store2.effective(base.clone(), target.clone(), .None)
+        assert eff2.folder
+        assert eff2.pref.key == .Some("size")
+        assert !store2.folders.contains_str("c:/gone/candidate")
+    }
+}
+
+test "roots add and remove by id" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("roots")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file: str = std.test.TempDir.join(dir, "store.json")?
+        let store: SortStore = SortStore.new(file.clone())
+        store.add_root("{\"id\":\"c:/media\",\"path\":\"C:/Media\",\"name\":\"Media\"}")?
+        store.add_root("{\"id\":\"c:/music\",\"path\":\"C:/Music\",\"name\":\"Music\"}")?
+        assert store.get_roots().len() == 2
+        assert store.remove_root("c:/media")?
+        assert !store.remove_root("c:/nope")?
+        assert store.get_roots().len() == 1
+        let reloaded: SortStore = load(file.clone())
+        assert reloaded.roots.len() == 1
+        assert reloaded.roots[0] == "{\"id\":\"c:/music\",\"path\":\"C:/Music\",\"name\":\"Music\"}"
+    }
+}
