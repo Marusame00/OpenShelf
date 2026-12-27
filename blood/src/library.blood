@@ -1,0 +1,521 @@
+/// Lazy directory listing cache, file classification, entry sorting and the
+/// resolve-within-root guard.
+namespace openshelf
+
+@derive(Copy, std.Eq)
+pub enum Kind {
+    Folder,
+    Video,
+    Audio,
+    Image,
+    Other,
+}
+
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        Kind.Folder => "folder",
+        Kind.Video => "video",
+        Kind.Audio => "audio",
+        Kind.Image => "image",
+        Kind.Other => "other",
+    }
+}
+
+pub fn kind_rank(k: Kind) -> i64 {
+    match k {
+        Kind.Folder => 0,
+        Kind.Video => 1,
+        Kind.Audio => 2,
+        Kind.Image => 3,
+        Kind.Other => 4,
+    }
+}
+
+pub struct Entry {
+    pub name: str,
+    pub path: str,
+    pub is_dir: bool,
+    pub size: Option<u64> = .None,
+    pub mtime_ms: Option<i64> = .None,
+    pub kind: Kind = Kind.Other,
+    pub link: Option<bool> = .None,
+    pub readable: bool = true,
+    pub duration: Option<f64> = .None,
+    pub error: Option<str> = .None,
+}
+
+fn is_video_ext(ext: str) -> bool {
+    let exts: [str] = [".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".mpg", ".mpeg", ".ts", ".m2ts", ".flv"]
+    for i in 0..exts.len() {
+        if ext == exts[i] { return true }
+    }
+    false
+}
+
+fn is_audio_ext(ext: str) -> bool {
+    let exts: [str] = [".mp3", ".flac", ".wav", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma", ".aiff"]
+    for i in 0..exts.len() {
+        if ext == exts[i] { return true }
+    }
+    false
+}
+
+fn is_image_ext(ext: str) -> bool {
+    let exts: [str] = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".tiff", ".tif", ".avif", ".heic", ".jxl"]
+    for i in 0..exts.len() {
+        if ext == exts[i] { return true }
+    }
+    false
+}
+
+pub fn classify(name: str, is_dir: bool) -> Kind {
+    if is_dir { return Kind.Folder }
+    let ext: str = path_ext_lower(name)
+    if is_video_ext(ext) { return Kind.Video }
+    if is_audio_ext(ext) { return Kind.Audio }
+    if is_image_ext(ext) { return Kind.Image }
+    Kind.Other
+}
+
+pub fn media_type(name: str) -> str {
+    let ext: str = path_ext_lower(name)
+    if ext == ".mp4" || ext == ".m4v" { return "video/mp4" }
+    if ext == ".mkv" { return "video/x-matroska" }
+    if ext == ".webm" { return "video/webm" }
+    if ext == ".mov" { return "video/quicktime" }
+    if ext == ".avi" { return "video/x-msvideo" }
+    if ext == ".mpg" || ext == ".mpeg" { return "video/mpeg" }
+    if ext == ".ts" || ext == ".m2ts" { return "video/mp2t" }
+    if ext == ".flv" { return "video/x-flv" }
+    if ext == ".mp3" { return "audio/mpeg" }
+    if ext == ".flac" { return "audio/flac" }
+    if ext == ".wav" { return "audio/wav" }
+    if ext == ".ogg" || ext == ".oga" || ext == ".opus" { return "audio/ogg" }
+    if ext == ".m4a" { return "audio/mp4" }
+    if ext == ".aac" { return "audio/aac" }
+    if ext == ".wma" { return "audio/x-ms-wma" }
+    if ext == ".aiff" { return "audio/aiff" }
+    if ext == ".jpg" || ext == ".jpeg" { return "image/jpeg" }
+    if ext == ".png" { return "image/png" }
+    if ext == ".gif" { return "image/gif" }
+    if ext == ".webp" { return "image/webp" }
+    if ext == ".bmp" { return "image/bmp" }
+    if ext == ".svg" { return "image/svg+xml" }
+    if ext == ".tiff" || ext == ".tif" { return "image/tiff" }
+    if ext == ".avif" { return "image/avif" }
+    if ext == ".heic" { return "image/heic" }
+    if ext == ".jxl" { return "image/jxl" }
+    "application/octet-stream"
+}
+
+fn is_digit_byte(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn compare_digit_runs(xs: [u8], ys: [u8]) -> i64 {
+    let xi: u64 = 0
+    while xi < xs.len() && xs[xi] == '0' { xi += 1 }
+    let yi: u64 = 0
+    while yi < ys.len() && ys[yi] == '0' { yi += 1 }
+    let xl: u64 = xs.len() - xi
+    let yl: u64 = ys.len() - yi
+    if xl != yl { return if xl < yl { -1 } else { 1 } }
+    let k: u64 = 0
+    while k < xl {
+        if xs[xi + k] != ys[yi + k] {
+            return if xs[xi + k] < ys[yi + k] { -1 } else { 1 }
+        }
+        k += 1
+    }
+    0
+}
+
+/// Natural, case-insensitive comparison: digit runs compare by numeric value
+/// ("a2.mp4" < "a10.mp4"), everything else by lowercased byte.
+pub fn natural_compare(a: str, b: str) -> i64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        let cx: u8 = ascii_lower_byte(x[i])
+        let cy: u8 = ascii_lower_byte(y[j])
+        if is_digit_byte(x[i]) && is_digit_byte(y[j]) {
+            let si: u64 = i
+            let sj: u64 = j
+            while i < x.len() && is_digit_byte(x[i]) { i += 1 }
+            while j < y.len() && is_digit_byte(y[j]) { j += 1 }
+            let r: i64 = compare_digit_runs(x[si..i], y[sj..j])
+            if r != 0 { return r }
+        } else {
+            if cx != cy { return if cx < cy { -1 } else { 1 } }
+            i += 1
+            j += 1
+        }
+    }
+    let rem_x: u64 = x.len() - i
+    let rem_y: u64 = y.len() - j
+    if rem_x == 0 && rem_y == 0 { return 0 }
+    if rem_x == 0 { -1 } else { 1 }
+}
+
+fn opt_size(v: Option<u64>) -> i64 {
+    match v {
+        .Some(x) => x.to_i64(),
+        .None => -1,
+    }
+}
+
+/// Stable comparison for a sort key and direction. Directories always sort
+/// before files; unavailable values (null size, unknown duration) sort as -1.
+/// Ties break on natural name order.
+pub fn compare_entries(a: Entry, b: Entry, key: str, dir: str, added_ms: Map<str, i64>) -> i64 {
+    if a.is_dir != b.is_dir { return if a.is_dir { -1 } else { 1 } }
+    let r: i64 = 0
+    if key == "type" {
+        let kr: i64 = kind_rank(a.kind) - kind_rank(b.kind)
+        r = if kr != 0 { kr } else { natural_compare(a.name, b.name) }
+    } else if key == "size" {
+        let d: i64 = opt_size(a.size) - opt_size(b.size)
+        r = if d != 0 { d } else { natural_compare(a.name, b.name) }
+    } else if key == "mtime" {
+        let av: i64 = a.mtime_ms ?? -1
+        let bv: i64 = b.mtime_ms ?? -1
+        let d: i64 = av - bv
+        r = if d != 0 { d } else { natural_compare(a.name, b.name) }
+    } else if key == "added" {
+        let av: i64 = added_ms.lookup_str(a.name) ?? -1
+        let bv: i64 = added_ms.lookup_str(b.name) ?? -1
+        let d: i64 = av - bv
+        r = if d != 0 { d } else { natural_compare(a.name, b.name) }
+    } else if key == "duration" {
+        let av: f64 = a.duration ?? -1.0
+        let bv: f64 = b.duration ?? -1.0
+        let d: i64 = if av < bv { -1 } else if av > bv { 1 } else { 0 }
+        r = if d != 0 { d } else { natural_compare(a.name, b.name) }
+    } else {
+        r = natural_compare(a.name, b.name)
+    }
+    if dir == "desc" { -r } else { r }
+}
+
+fn sort_by_name(mut v: Vec<Entry>) {
+    let i: u64 = 1
+    while i < v.len() {
+        let cur: Entry = v[i].clone()
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && natural_compare(v[j.to_u64()].name, cur.name) > 0 {
+            v[(j + 1).to_u64()] = v[j.to_u64()].clone()
+            j -= 1
+        }
+        v[(j + 1).to_u64()] = cur
+        i += 1
+    }
+}
+
+/// Named entries keep their stored sequence; the rest are appended in natural
+/// order. Returns a new list, never mutates the input.
+pub fn apply_manual_order(entries: Vec<Entry>, order: [str]) -> Vec<Entry> {
+    if order.len() == 0 { return entries.clone() }
+    let used: Vec<bool> = Vec.filled<bool>(entries.len(), false)
+    let named: Vec<Entry> = Vec.new()
+    for i in 0..order.len() {
+        let name: str = order[i]
+        let k: u64 = 0
+        while k < entries.len() {
+            if !used[k] && entries[k].name == name {
+                used[k] = true
+                named.push(entries[k].clone())
+                break
+            }
+            k += 1
+        }
+    }
+    let rest: Vec<Entry> = Vec.new()
+    for k in 0..entries.len() {
+        if !used[k] { rest.push(entries[k].clone()) }
+    }
+    sort_by_name(mut rest)
+    for k in 0..rest.len() {
+        named.push(rest[k].clone())
+    }
+    named
+}
+
+fn strip_leading_slashes(s: str) -> str {
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() && bytes[i] == '/' { i += 1 }
+    if i == 0 { return s.clone() }
+    if i >= bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes[i..bytes.len()])
+}
+
+/// Join `rel` under `root_path` and reject anything that escapes the root.
+/// Mirrors the JS guard: backslashes normalise, `..` collapses, comparison is
+/// case-insensitive on every platform.
+pub fn resolve_within(root_path: str, rel: str) -> Result<str, str> {
+    let root: str = path_normalize(root_path)
+    let cleaned_rel: str = strip_leading_slashes(to_slash(rel))
+    let joined: str = path_abs(root, cleaned_rel)
+    let prefix: str = if root.ends_with("/") { root.clone() } else { std.text.concat(root, "/") }
+    if eq_ci(joined, root) || starts_with_ci(joined, prefix) {
+        .Ok(joined)
+    } else {
+        .Err("EACCES")
+    }
+}
+
+fn io_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "ENOENT",
+        std.sys.IoKind.Denied => "EACCES",
+        std.sys.IoKind.NotPermitted => "EPERM",
+        std.sys.IoKind.NotDir => "ENOTDIR",
+        std.sys.IoKind.IsDir => "EISDIR",
+        std.sys.IoKind.Exists => "EEXIST",
+        _ => "EIO",
+    }
+}
+
+fn stat_entry(name: str, full: str) -> Entry needs { std.sys.Fs } {
+    let lst: std.sys.Stat = try { std.sys.Fs.stat(full)? } catch {
+        std.sys.IoError { kind, .. } => return Entry {
+            name: name.clone(), path: full.clone(), is_dir: false,
+            size: .None, mtime_ms: .None, kind: Kind.Other, link: .None,
+            readable: false, duration: .None, error: .Some(io_code(kind)),
+        },
+    }
+    let is_link: bool = lst.kind is std.sys.FileKind.Symlink
+    let st: std.sys.Stat = if is_link {
+        try { std.sys.Fs.stat(std.sys.Fs.resolve(full)?)? } catch {
+            std.sys.IoError { kind, .. } => return Entry {
+                name: name.clone(), path: full.clone(), is_dir: false,
+                size: .None, mtime_ms: .None, kind: Kind.Other, link: .Some(true),
+                readable: false, duration: .None, error: .Some(io_code(kind)),
+            },
+        }
+    } else {
+        lst
+    }
+    let is_dir: bool = st.kind is std.sys.FileKind.Dir
+    Entry {
+        name: name.clone(),
+        path: full.clone(),
+        is_dir,
+        size: .Some(st.len),
+        mtime_ms: .Some(st.modified.ns / 1000000),
+        kind: classify(name, is_dir),
+        link: .Some(is_link),
+        readable: true,
+        duration: .None,
+        error: .None,
+    }
+}
+
+struct CachedDir {
+    mtime_ms: i64,
+    at_ms: u64,
+    entries: Vec<Entry>,
+}
+
+pub struct Library {
+    ttl_ms: u64,
+    cache: Shared<Mutex<Map<str, CachedDir>>>,
+}
+
+pub fn Library.new(ttl_ms: u64) -> Library {
+    Library { ttl_ms, cache: Shared.new_mutex(Map.new<str, CachedDir>()) }
+}
+
+pub fn Library.close(move lib: Library) {
+    let Library { ttl_ms, cache } = move lib
+    let _ = ttl_ms
+    Shared.release_mutex(move cache)
+}
+
+/// List a directory (follows symlinks). Cached for `ttl_ms` keyed on the
+/// folder's own mtime. Fails with the OS error when the folder is unreadable.
+pub fn Library.list(lib: Library, abs_dir: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let real: str = std.sys.Fs.resolve(abs_dir)?
+    let st: std.sys.Stat = std.sys.Fs.stat(real)?
+    let mtime_ms: i64 = st.modified.ns / 1000000
+    let now_ms: u64 = std.sys.Clock.now() / 1000000
+    let hit: Option<Vec<Entry>> = lib.cache.with_mutex { mut cache =>
+        match cache.lookup_str(abs_dir) {
+            .Some(c) => if c.mtime_ms == mtime_ms && now_ms >= c.at_ms && now_ms - c.at_ms <= lib.ttl_ms {
+                .Some(c.entries.clone())
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+    }
+    if hit is .Some(entries) { return entries }
+
+    let dir_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(real)?
+    let out: Vec<Entry> = Vec.new()
+    for i in 0..dir_entries.len() {
+        let name: str = dir_entries[i].name.clone()
+        let full: str = path_join(abs_dir, name)
+        out.push(stat_entry(name, full))
+    }
+    let _ = lib.cache.with_mutex { mut cache =>
+        cache.put(abs_dir.clone(), CachedDir { mtime_ms, at_ms: now_ms, entries: out.clone() })
+    }
+    out
+}
+
+/// Force a re-list on the next request.
+pub fn Library.invalidate(lib: Library, abs_dir: str) {
+    let _ = lib.cache.with_mutex { mut cache => cache.remove(abs_dir.clone()) }
+}
+
+fn entry(name: str, is_dir: bool, size: Option<u64>, mtime_ms: Option<i64>, kind: Kind, duration: Option<f64>) -> Entry {
+    Entry {
+        name: name.clone(), path: std.text.concat("C:/m/", name), is_dir, size, mtime_ms, kind,
+        link: .Some(false), readable: true, duration, error: .None,
+    }
+}
+
+test "classify and media type cover the JS tables" {
+    assert classify("clip.MP4", false) is Kind.Video
+    assert classify("song.flac", false) is Kind.Audio
+    assert classify("pic.JPG", false) is Kind.Image
+    assert classify("notes.txt", false) is Kind.Other
+    assert classify("Movies", true) is Kind.Folder
+    assert classify(".hidden", false) is Kind.Other
+    assert kind_name(Kind.Folder) == "folder"
+    assert kind_name(Kind.Video) == "video"
+    assert media_type("a.MKV") == "video/x-matroska"
+    assert media_type("a.opus") == "audio/ogg"
+    assert media_type("a.jpeg") == "image/jpeg"
+    assert media_type("a.bin") == "application/octet-stream"
+}
+
+test "natural compare orders numbers and ignores case" {
+    assert natural_compare("a2.mp4", "a10.mp4") < 0
+    assert natural_compare("a10.mp4", "a2.mp4") > 0
+    assert natural_compare("B.mp4", "a.mp4") > 0
+    assert natural_compare("a.mp4", "A.mp4") == 0
+    assert natural_compare("a02.mp4", "a2.mp4") == 0
+    assert natural_compare("a", "ab") < 0
+    assert natural_compare("", "a") < 0
+}
+
+test "compare entries floats folders, handles nulls and ties" {
+    let none: Map<str, i64> = Map.new()
+    let dir = entry("Zeta", true, .None, .None, Kind.Folder, .None)
+    let vid = entry("b.mp4", false, .Some(200), .Some(20), Kind.Video, .Some(5.0))
+    let aud = entry("a.mp3", false, .Some(100), .Some(10), Kind.Audio, .None)
+    let img = entry("c.jpg", false, .Some(300), .Some(30), Kind.Image, .None)
+    assert compare_entries(dir, vid, "name", "asc", none) < 0
+    assert compare_entries(vid, dir, "name", "asc", none) > 0
+    assert compare_entries(aud, vid, "name", "asc", none) < 0
+    assert compare_entries(vid, aud, "name", "desc", none) < 0
+    assert compare_entries(aud, vid, "size", "asc", none) < 0
+    assert compare_entries(aud, vid, "size", "desc", none) > 0
+    assert compare_entries(aud, vid, "mtime", "asc", none) < 0
+    assert compare_entries(aud, vid, "type", "asc", none) > 0
+    assert compare_entries(vid, aud, "type", "desc", none) > 0
+    assert compare_entries(vid, aud, "duration", "asc", none) > 0
+    assert compare_entries(aud, vid, "duration", "desc", none) > 0
+    let unknown = entry("z.mp4", false, .None, .None, Kind.Video, .None)
+    assert compare_entries(aud, unknown, "size", "asc", none) > 0
+    assert compare_entries(aud, unknown, "size", "desc", none) < 0
+    let tie_a = entry("a.mp4", false, .Some(100), .Some(10), Kind.Video, .None)
+    let tie_b = entry("b.mp4", false, .Some(100), .Some(10), Kind.Video, .None)
+    assert compare_entries(tie_b, tie_a, "size", "asc", none) > 0
+    assert compare_entries(tie_b, tie_a, "size", "desc", none) < 0
+    let added: Map<str, i64> = Map.new()
+    added.put("a.mp3", 500)
+    added.put("b.mp4", 100)
+    assert compare_entries(vid, aud, "added", "asc", added) < 0
+    assert compare_entries(vid, aud, "added", "desc", added) > 0
+    assert compare_entries(vid, aud, "bogus", "asc", none) > 0
+}
+
+test "manual order keeps named sequence and appends the rest naturally" {
+    let entries: Vec<Entry> = Vec.new()
+    entries.push(entry("a10.mp4", false, .None, .None, Kind.Video, .None))
+    entries.push(entry("a2.mp4", false, .None, .None, Kind.Video, .None))
+    entries.push(entry("b.mp4", false, .None, .None, Kind.Video, .None))
+    entries.push(entry("c.mp4", false, .None, .None, Kind.Video, .None))
+    let order: [str] = ["c.mp4", "missing.mp4", "c.mp4"]
+    let out: Vec<Entry> = apply_manual_order(entries, order)
+    assert out.len() == 4
+    assert out[0].name == "c.mp4"
+    assert out[1].name == "a2.mp4"
+    assert out[2].name == "a10.mp4"
+    assert out[3].name == "b.mp4"
+    let empty: [str] = []
+    let same: Vec<Entry> = apply_manual_order(entries, empty)
+    assert same.len() == 4
+    assert same[0].name == "a10.mp4"
+}
+
+test "resolve within rejects traversal and normalises separators" {
+    assert resolve_within("C:/Media", "Movies/a.mp4") == .Ok("C:/Media/Movies/a.mp4")
+    assert resolve_within("C:/Media", "Movies\\a.mp4") == .Ok("C:/Media/Movies/a.mp4")
+    assert resolve_within("C:/Media", "") == .Ok("C:/Media")
+    assert resolve_within("C:/Media", ".") == .Ok("C:/Media")
+    assert resolve_within("C:/Media", "Movies/../a.mp4") == .Ok("C:/Media/a.mp4")
+    assert resolve_within("C:/Media", "../secret.txt") == .Err("EACCES")
+    assert resolve_within("C:/Media", "Movies/../../secret.txt") == .Err("EACCES")
+    assert resolve_within("C:/Media", "..\\secret.txt") == .Err("EACCES")
+    assert resolve_within("C:/Media", "/etc/passwd") == .Ok("C:/Media/etc/passwd")
+    assert resolve_within("C:/Media", "C:/Windows/win.ini") == .Err("EACCES")
+    assert resolve_within("C:/Media", "C:/Media2/x") == .Err("EACCES")
+}
+
+test "library lists, caches by mtime and invalidates" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("lib")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let sub: str = std.test.TempDir.join(dir, "Sub")?
+        std.sys.Fs.make_dir_all(sub)?
+        let f1: str = std.test.TempDir.join(dir, "a10.mp4")?
+        let f2: str = std.test.TempDir.join(dir, "a2.mp4")?
+        std.sys.Fs.write(f1, Vec.filled<u8>(10, 1))?
+        std.sys.Fs.write(f2, Vec.filled<u8>(20, 2))?
+
+        let lib: Library = Library.new(30000)
+        defer lib.close()
+        let base: str = dir.path()
+        let entries: Vec<Entry> = lib.list(base)?
+        assert entries.len() == 3
+        let names: Vec<str> = Vec.new()
+        for i in 0..entries.len() { names.push(entries[i].name.clone()) }
+        let found_sub = false
+        let found_vid = false
+        for i in 0..entries.len() {
+            if entries[i].name == "Sub" {
+                found_sub = true
+                assert entries[i].is_dir
+                assert entries[i].kind is Kind.Folder
+            }
+            if entries[i].name == "a2.mp4" {
+                found_vid = true
+                assert !entries[i].is_dir
+                assert entries[i].kind is Kind.Video
+                assert entries[i].size == .Some(20)
+                assert entries[i].readable
+                assert entries[i].link == .Some(false)
+                assert entries[i].mtime_ms is .Some(_)
+            }
+        }
+        assert found_sub
+        assert found_vid
+
+        let again: Vec<Entry> = lib.list(base)?
+        assert again.len() == 3
+        lib.invalidate(base)
+        let f3: str = std.test.TempDir.join(dir, "b.mp3")?
+        std.sys.Fs.write(f3, Vec.filled<u8>(5, 3))?
+        let after: Vec<Entry> = lib.list(base)?
+        assert after.len() == 4
+        let missing_path: str = std.test.TempDir.join(dir, "missing")?
+        let failed: bool = try { let _ = lib.list(missing_path)?; false } catch { std.sys.IoError { .. } => true }
+        assert failed
+    }
+}
