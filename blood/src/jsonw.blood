@@ -1,0 +1,134 @@
+namespace openshelf
+
+pub struct JsonWriter {
+    pub out: std.bytes.Bytes,
+    pub first: Vec<bool>,
+    pub pending: bool,
+}
+
+pub fn jw_new() -> JsonWriter {
+    JsonWriter { out: std.bytes.Bytes.new(), first: Vec.new(), pending: false }
+}
+
+fn jw_prefix(mut w: JsonWriter) {
+    if w.pending {
+        w.pending = false
+        return
+    }
+    if w.first.len() == 0 { return }
+    let top: u64 = w.first.len() - 1
+    if w.first[top] {
+        w.first[top] = false
+    } else {
+        w.out.push_byte(',')
+    }
+}
+
+pub fn JsonWriter.begin_obj(mut w: JsonWriter) {
+    jw_prefix(mut w)
+    w.out.push_byte('{')
+    w.first.push(true)
+}
+
+pub fn JsonWriter.end_obj(mut w: JsonWriter) {
+    let _ = w.first.pop() ?? false
+    w.out.push_byte('}')
+}
+
+pub fn JsonWriter.begin_arr(mut w: JsonWriter) {
+    jw_prefix(mut w)
+    w.out.push_byte('[')
+    w.first.push(true)
+}
+
+pub fn JsonWriter.end_arr(mut w: JsonWriter) {
+    let _ = w.first.pop() ?? false
+    w.out.push_byte(']')
+}
+
+pub fn JsonWriter.key(mut w: JsonWriter, name: str) {
+    jw_prefix(mut w)
+    std.json.push_str_with(mut w.out, name, std.json.PutStrOptions {})
+    w.out.push_byte(':')
+    w.pending = true
+}
+
+pub fn JsonWriter.str_val(mut w: JsonWriter, s: str) {
+    jw_prefix(mut w)
+    std.json.push_str_with(mut w.out, s, std.json.PutStrOptions {})
+}
+
+pub fn JsonWriter.u64_val(mut w: JsonWriter, v: u64) {
+    jw_prefix(mut w)
+    w.out.push_u64(v)
+}
+
+pub fn JsonWriter.i64_val(mut w: JsonWriter, v: i64) {
+    jw_prefix(mut w)
+    w.out.push_i64(v)
+}
+
+pub fn JsonWriter.bool_val(mut w: JsonWriter, v: bool) {
+    jw_prefix(mut w)
+    w.out.push_str(if v { "true" } else { "false" })
+}
+
+pub fn JsonWriter.null_val(mut w: JsonWriter) {
+    jw_prefix(mut w)
+    w.out.push_str("null")
+}
+
+pub fn JsonWriter.raw_val(mut w: JsonWriter, raw: str) {
+    jw_prefix(mut w)
+    w.out.push_str(raw)
+}
+
+pub fn JsonWriter.f64_val(mut w: JsonWriter, v: f64) {
+    jw_prefix(mut w)
+    w.out.push_str(json_f64_text(v))
+}
+
+pub fn JsonWriter.finish(move w: JsonWriter) -> str {
+    std.bytes.Bytes.into_str_lossy(move w.out)
+}
+
+pub fn json_f64_text(x: f64) -> str {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) { return "null" }
+    if x >= -9007199254740992.0 && x <= 9007199254740992.0 {
+        let i: i64 = x.to_i64()
+        if i.to_f64() == x { return std.text.show(i) }
+    }
+    std.json.encode<f64>(x)
+}
+
+pub fn json_quote(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "json writer emits compact objects and js-compatible numbers" {
+    let w = jw_new()
+    w.begin_obj()
+    w.key("a")
+    w.u64_val(1)
+    w.key("b")
+    w.str_val("x\"y")
+    w.key("c")
+    w.f64_val(10.0)
+    w.key("d")
+    w.f64_val(1.5)
+    w.key("e")
+    w.bool_val(true)
+    w.key("f")
+    w.null_val()
+    w.key("g")
+    w.begin_arr()
+    w.u64_val(1)
+    w.u64_val(2)
+    w.end_arr()
+    w.end_obj()
+    assert w.finish() == r#"{"a":1,"b":"x\"y","c":10,"d":1.5,"e":true,"f":null,"g":[1,2]}"#
+    assert json_f64_text(std.f64.NAN) == "null"
+    assert json_f64_text(1735000000123.456) == "1735000000123.456"
+}

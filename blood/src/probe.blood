@@ -1,0 +1,338 @@
+namespace openshelf
+
+const EBML_SEGMENT: u64 = 0x18538067
+const EBML_INFO: u64 = 0x1549A966
+const EBML_DURATION: u64 = 0x4489
+const EBML_TIMESTAMP_SCALE: u64 = 0x2AD7B1
+
+const MP4_MAX_HEAD: u64 = 262144
+const MP4_MAX_TAIL: u64 = 2097152
+const MKV_MAX_HEAD: u64 = 262144
+
+pub fn probe_duration(abs_path: str) -> Option<f64> needs { std.sys.Fs } {
+    let ext: str = path_ext_lower(abs_path)
+    if ext == ".mkv" || ext == ".webm" { return probe_mkv(abs_path) }
+    if ext == ".mp4" || ext == ".m4v" || ext == ".mov" { return probe_mp4(abs_path) }
+    .None
+}
+
+fn read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24) | (buf[off + 1].to_u32() << 16) | (buf[off + 2].to_u32() << 8) | buf[off + 3].to_u32()
+}
+
+fn read_u64_be(buf: [u8], off: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v = (v << 8) | buf[off + i].to_u64()
+    }
+    v
+}
+
+fn read_uint_be(buf: [u8], off: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n {
+        v = (v << 8) | buf[off + i].to_u64()
+    }
+    v
+}
+
+fn read_f64_be(buf: [u8], off: u64) -> f64 {
+    std.f64.from_bits(read_u64_be(buf, off))
+}
+
+fn box_type_is(buf: [u8], off: u64, name: str) -> bool {
+    if off + 4 > buf.len() { return false }
+    let n: [u8] = name
+    if n.len() != 4 { return false }
+    buf[off] == n[0] && buf[off + 1] == n[1] && buf[off + 2] == n[2] && buf[off + 3] == n[3]
+}
+
+fn read_region(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let _ = std.sys.Fs.read_at(fd, at, len, mut buf) ?? 0
+    buf
+}
+
+fn probe_mp4(abs_path: str) -> Option<f64> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(abs_path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = try { std.sys.Fs.size(fd)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if size < 32 { return .None }
+
+    let head_size: u64 = std.num.min(MP4_MAX_HEAD, size)
+    let head_buf: std.bytes.Bytes = read_region(fd, 0, head_size)
+    let head: [u8] = head_buf.view_of()
+    let head_len: u64 = head.len()
+    let off: u64 = 0
+    while off + 8 <= head_len {
+        let box_size: u64 = read_u32_be(head, off).to_u64()
+        if box_size == 1 { break }
+        if box_size < 8 { break }
+        if box_type_is(head, off + 4, "moov") {
+            let end: u64 = off + std.num.min(box_size, head_len - off)
+            if find_mvhd(head[off..end]) is .Some(d) { return .Some(d) }
+        }
+        if box_type_is(head, off + 4, "mdat") && box_size >= head_len - off { break }
+        off += box_size
+        if box_size == 0 { break }
+    }
+
+    let tail_size: u64 = std.num.min(MP4_MAX_TAIL, size)
+    let tail_buf: std.bytes.Bytes = read_region(fd, size - tail_size, tail_size)
+    let tail: [u8] = tail_buf.view_of()
+    let tail_len: u64 = tail.len()
+    off = 0
+    while off + 8 <= tail_len {
+        let box_size: u64 = read_u32_be(tail, off).to_u64()
+        if box_size < 8 { break }
+        if box_type_is(tail, off + 4, "moov") {
+            let end: u64 = off + std.num.min(box_size, tail_len - off)
+            if find_mvhd(tail[off..end]) is .Some(d) { return .Some(d) }
+        }
+        off += box_size
+        if box_size == 0 { break }
+    }
+    .None
+}
+
+fn find_mvhd(moov: [u8]) -> Option<f64> {
+    let len: u64 = moov.len()
+    let off: u64 = 8
+    while off + 8 <= len {
+        let box_size: u64 = read_u32_be(moov, off).to_u64()
+        if box_size < 8 { break }
+        if box_type_is(moov, off + 4, "mvhd") {
+            let end: u64 = off + std.num.min(box_size, len - off)
+            return parse_mvhd(moov[off + 8..end])
+        }
+        off += box_size
+        if box_size == 0 { break }
+    }
+    .None
+}
+
+fn parse_mvhd(mvhd: [u8]) -> Option<f64> {
+    let len: u64 = mvhd.len()
+    if len < 1 { return .None }
+    let version: u8 = mvhd[0]
+    let ts: u64 = 0
+    let dur: f64 = 0.0
+    if version == 1 {
+        if len < 32 { return .None }
+        ts = read_u32_be(mvhd, 20).to_u64()
+        dur = read_u64_be(mvhd, 24).to_f64()
+    } else {
+        if len < 20 { return .None }
+        ts = read_u32_be(mvhd, 12).to_u64()
+        dur = read_u32_be(mvhd, 16).to_f64()
+    }
+    if ts == 0 || dur == 0.0 { return .None }
+    .Some(dur / ts.to_f64())
+}
+
+fn probe_mkv(abs_path: str) -> Option<f64> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(abs_path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = try { std.sys.Fs.size(fd)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let head_size: u64 = std.num.min(MKV_MAX_HEAD, size)
+    let head_buf: std.bytes.Bytes = read_region(fd, 0, head_size)
+    let head: [u8] = head_buf.view_of()
+    let head_len: u64 = head.len()
+
+    let pos: u64 = 0
+    let seen_segment: bool = false
+    let duration: Option<f64> = .None
+    let ts_scale: u64 = 1000000
+    while pos + 2 <= head_len {
+        let id = read_vint(head, pos, true) ?? break
+        pos += id.1
+        let size_v = read_vint(head, pos, false) ?? break
+        pos += size_v.1
+        let end: u64 = pos.saturating_add(size_v.0)
+
+        if id.0 == EBML_SEGMENT {
+            if !seen_segment {
+                seen_segment = true
+                continue
+            }
+            break
+        }
+        if id.0 == EBML_INFO {
+            let info_end: u64 = std.num.min(end, head_len)
+            let ip: u64 = pos
+            while ip + 2 <= info_end {
+                let iid = read_vint(head, ip, true) ?? break
+                ip += iid.1
+                let isz = read_vint(head, ip, false) ?? break
+                ip += isz.1
+                let ival: u64 = isz.0
+                if iid.0 == EBML_DURATION && ival <= 8 && ip + ival <= info_end {
+                    duration = .Some(read_f64_be(head, ip))
+                }
+                if iid.0 == EBML_TIMESTAMP_SCALE && ival <= 8 && ip + ival <= info_end {
+                    ts_scale = read_uint_be(head, ip, ival)
+                }
+                ip += ival
+            }
+        }
+        if id.0 == EBML_DURATION && duration is .None {
+            let ival: u64 = size_v.0
+            if ival <= 8 && pos + ival <= head_len {
+                duration = .Some(read_f64_be(head, pos))
+            }
+        }
+        if duration is .Some(d) {
+            if d > 0.0 {
+                let rounded: f64 = round_half_up(d)
+                return .Some(ts_scale.to_f64() * rounded / 1000000000.0)
+            }
+        }
+        pos = end
+        if end == 0 { break }
+    }
+    .None
+}
+
+fn round_half_up(x: f64) -> f64 {
+    if x >= 0.0 { (x + 0.5).to_i64().to_f64() } else { (x - 0.5).to_i64().to_f64() }
+}
+
+fn read_vint(buf: [u8], off: u64, include_marker: bool) -> Option<(u64, u64)> {
+    if off >= buf.len() { return .None }
+    let first: u8 = buf[off]
+    let len: u64 = 1
+    let mask: u8 = 0x80
+    while (first & mask) == 0 && mask != 0 {
+        mask = mask >> 1
+        len += 1
+    }
+    if len > 8 || off + len > buf.len() { return .None }
+    let value: u64 = 0
+    if include_marker {
+        for i in 0..len {
+            value = value * 256 + buf[off + i].to_u64()
+        }
+    } else {
+        value = (first & (mask - 1)).to_u64()
+        for i in 1..len {
+            value = value * 256 + buf[off + i].to_u64()
+        }
+    }
+    .Some((value, len))
+}
+
+test "vint decoding reads ids and sizes" {
+    let b: [u8] = [0x1A, 0x45, 0xDF, 0xA3, 0x93, 0x42, 0x82, 0x88]
+    let id = read_vint(b, 0, true) ?? (0, 0)
+    assert id.0 == 0x1A45DFA3
+    assert id.1 == 4
+    let sz = read_vint(b, 4, false) ?? (0, 0)
+    assert sz.0 == 19
+    assert sz.1 == 1
+    let sz2 = read_vint(b, 5, false) ?? (0, 0)
+    assert sz2.0 == 642
+    assert sz2.1 == 2
+    assert read_vint(b, 8, false) is .None
+}
+
+test "mp4 mvhd parsing handles version 0 and 1" {
+    let v0: [u8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x03, 0xE8, 0x00, 0x00, 0x27, 0x10]
+    assert parse_mvhd(v0) == .Some(10.0)
+    let v1: Vec<u8> = Vec.filled<u8>(40, 0)
+    v1[0] = 1
+    v1[20] = 0x00
+    v1[21] = 0x00
+    v1[22] = 0x03
+    v1[23] = 0xE8
+    v1[31] = 0x64
+    assert parse_mvhd(v1.view_of()) == .Some(0.1)
+    assert parse_mvhd([0, 0, 0, 0]) is .None
+}
+
+fn push_u32_be(mut v: Vec<u8>, x: u32) {
+    v.push(((x >> 24) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push((x & 0xFF).to_u8())
+}
+
+fn push_u64_be(mut v: Vec<u8>, x: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        v.push(((x >> (56 - i * 8)) & 0xFF).to_u8())
+        i += 1
+    }
+}
+
+test "probe reads mp4 and mkv durations from disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    let dir = std.test.TempDir.with_prefix("probe")?
+    defer std.test.TempDir.close_quiet(move dir)
+
+    let mp4: Vec<u8> = Vec.new()
+    push_u32_be(mut mp4, 16)
+    mp4.push('f')
+    mp4.push('t')
+    mp4.push('y')
+    mp4.push('p')
+    mp4.push('i')
+    mp4.push('s')
+    mp4.push('o')
+    mp4.push('m')
+    push_u32_be(mut mp4, 0)
+    push_u32_be(mut mp4, 36)
+    mp4.push('m')
+    mp4.push('o')
+    mp4.push('o')
+    mp4.push('v')
+    push_u32_be(mut mp4, 28)
+    mp4.push('m')
+    mp4.push('v')
+    mp4.push('h')
+    mp4.push('d')
+    push_u32_be(mut mp4, 0)
+    push_u32_be(mut mp4, 0)
+    push_u32_be(mut mp4, 0)
+    push_u32_be(mut mp4, 1000)
+    push_u32_be(mut mp4, 10000)
+    let mp4_path: str = std.test.TempDir.join(dir, "clip.mp4")?
+    std.sys.Fs.write(mp4_path, mp4)?
+    assert probe_duration(mp4_path) == .Some(10.0)
+
+    let mkv: Vec<u8> = Vec.new()
+    push_u32_be(mut mkv, 0x1A45DFA3)
+    mkv.push(0x84)
+    push_u32_be(mut mkv, 0)
+    push_u32_be(mut mkv, 0x18538067)
+    mkv.push(0x97)
+    push_u32_be(mut mkv, 0x1549A966)
+    mkv.push(0x92)
+    mkv.push(0x2A)
+    mkv.push(0xD7)
+    mkv.push(0xB1)
+    mkv.push(0x83)
+    mkv.push(0x0F)
+    mkv.push(0x42)
+    mkv.push(0x40)
+    mkv.push(0x44)
+    mkv.push(0x89)
+    mkv.push(0x88)
+    push_u64_be(mut mkv, std.f64.to_bits(10000.0))
+    let mkv_path: str = std.test.TempDir.join(dir, "clip.mkv")?
+    std.sys.Fs.write(mkv_path, mkv)?
+    assert probe_duration(mkv_path) == .Some(10.0)
+
+    let other_path: str = std.test.TempDir.join(dir, "clip.avi")?
+    std.sys.Fs.write(other_path, Vec.filled<u8>(64, 0))?
+    assert probe_duration(other_path) is .None
+    assert probe_duration(std.test.TempDir.join(dir, "missing.mp4")?) is .None
+    }
+}
