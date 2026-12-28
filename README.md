@@ -38,9 +38,10 @@ double-click — **Node.js is not needed**, the installer bundles it.
 
 **1. Download the installer.**
 
-From the [releases page](https://github.com/Marusame00/OpenShelf/releases/latest),
-take `OpenShelf-<version>-setup-win-x64.exe`. Prefer no installation? Take
-`OpenShelf-<version>-portable-win-x64.zip` instead and skip to step 3.
+From the [OpenShelf v1.2.0 release](https://github.com/Marusame00/OpenShelf/releases/tag/v1.2.0)
+(the Node.js version), take `OpenShelf-<version>-setup-win-x64.exe`. Prefer no
+installation? Take `OpenShelf-<version>-portable-win-x64.zip` instead and skip
+to step 3.
 
 **2. Run it.**
 
@@ -82,7 +83,7 @@ Check it worked — open a terminal and run `node --version`. You should see `v1
 
 **2. Get OpenShelf.**
 
-Download the source zip from the releases page: <https://github.com/Marusame00/OpenShelf/releases/latest> ("Source code (zip)"), then extract it anywhere — for example `C:\OpenShelf`. There is no build step.
+Download the source zip from the [OpenShelf v1.2.0 release](https://github.com/Marusame00/OpenShelf/releases/tag/v1.2.0) ("Source code (zip)"), then extract it anywhere — for example `C:\OpenShelf`. There is no build step.
 
 **3. Point it at your media.**
 
@@ -103,15 +104,15 @@ Use forward slashes (`D:/Media`) or doubled backslashes (`D:\\Media`). Folders l
 
 **4. Run it.**
 
-Double-click `start.bat`. It opens <http://localhost:8090> in your browser and serves your library. `stop.bat` shuts it down.
+Double-click `start.bat`; it opens <http://localhost:8090> in your browser and serves your library. On Linux run `node server.js` and open the URL yourself. `stop.bat` shuts it down.
 
 That is the whole install. No accounts, no database, no package install, no admin rights after step 1.
 
 ## Windows builds in detail
 
-Both Windows builds on the
-[releases page](https://github.com/Marusame00/OpenShelf/releases/latest) include
-`node.exe`, so **Node.js does not need to be installed**.
+Both Node.js Windows builds in the
+[OpenShelf v1.2.0 release](https://github.com/Marusame00/OpenShelf/releases/tag/v1.2.0)
+include `node.exe`, so **Node.js does not need to be installed**.
 
 | Build | What it is |
 |---|---|
@@ -132,7 +133,8 @@ notification area. Right-click it for **Open OpenShelf**, **Open app folder**,
 
 ### OpenShelf Blood (native build)
 
-The same server ported to Blood ships alongside as **OpenShelf Blood**:
+The same server ported to Blood ships as a separate Windows release,
+[**OpenShelf Blood v1.2.0**](https://github.com/Marusame00/OpenShelf/releases/tag/blood-v1.2.0):
 
 | Build | What it is |
 |---|---|
@@ -157,7 +159,7 @@ The same server ported to Blood ships alongside as **OpenShelf Blood**:
 
 ## Quick start
 
-**Windows:** run `OpenShelf-<version>-setup-win-x64.exe` from the [releases page](https://github.com/Marusame00/OpenShelf/releases/latest) and launch **OpenShelf** from the Start Menu — no console, no Node install. Running from source instead: double-click `start.bat`, which opens the web UI and serves your library; `stop.bat` force-closes it. Add folders with **+ Folder** in the sidebar, or list them in `openshelf.config.json` (copy the example first).
+**Windows:** run `OpenShelf-<version>-setup-win-x64.exe` from the [OpenShelf v1.2.0 release](https://github.com/Marusame00/OpenShelf/releases/tag/v1.2.0) and launch **OpenShelf** from the Start Menu — no console, no Node install. Running from source instead: double-click `start.bat`, which opens the web UI and serves your library; `stop.bat` force-closes it. Add folders with **+ Folder** in the sidebar, or list them in `openshelf.config.json` (copy the example first).
 
 **Anywhere (Node >= 18, zero dependencies):**
 
@@ -178,10 +180,11 @@ Command-line flags (env vars `OSHELF_*` also work):
 | `--host <addr>` | OSHELF_HOST | 0.0.0.0 | Bind address |
 | `--config <file>` | OSHELF_CONFIG | — | JSON config file (see below) |
 | `--cache-ttl <ms>` | OSHELF_CACHE_TTL | 30000 | Directory listing cache lifetime |
-| — | OSHELF_PEERS | — | Space-separated IPs to unicast SSDP NOTIFY to (e.g. a phone that misses multicast) |
+| — | OSHELF_PEERS | — | Space- or comma-separated IPs to unicast SSDP NOTIFY to (e.g. a phone that misses multicast) |
 | — | OSHELF_DEBUG_SSDP | — | Set to 1 to log every SSDP packet (diagnostics) |
 | `--store <file>` | OSHELF_STORE | sortstore.json | Sort-preference store path |
 | `--data-dir <dir>` | OSHELF_DATA | store's dir | Runtime files directory |
+| `--thumbs-dir <dir>` | OSHELF_THUMBS | per-user cache folder | Thumbnail cache folder |
 | `--upnp off` | OSHELF_UPNP | on | Disable the UPnP stub |
 
 JSON config file (keys mirror flags minus the ones given on the command line):
@@ -199,7 +202,7 @@ JSON config file (keys mirror flags minus the ones given on the command line):
 
 ## How sort memory works
 
-- The **effective sort** of a folder is its own saved sort, else the nearest ancestor's, else the **global default** (setable from the sidebar). The UI shows where the applied sort came from.
+- The **effective sort** of a folder is its own saved sort, else the nearest ancestor's, else the **global default** (settable from the sidebar). The UI shows where the applied sort came from.
 - **Manual order** is a persisted, per-folder sequence of entry names, arranged with up/down arrows in the UI.
 - **Date added** is the first time OpenShelf saw the file (there's no historical metadata to recover a true added date).
 - **Rename/move survival**: each listed folder records a hash of its child names; when a folder's stored key no longer exists, the pref is adopted by any live folder with the same children hash — so a renamed or moved folder keeps its sort. The adoption pass is bounded (500 entries).
@@ -232,7 +235,7 @@ Browse response shape (abridged):
 }
 ```
 
-`sortOrigin.level` is `folder` (set here), `parent` (inherited), or `global`. `duration` appears only for probed mp4/mkv.
+`sortOrigin.level` is `folder` (set here), `parent` (inherited), or `global`. `duration` is `null` unless the file was probed (mp4/mkv).
 
 ## Streaming details
 
@@ -267,9 +270,10 @@ src/upnp.js          UPnP/DLNA: SSDP discovery + ContentDirectory SOAP
 src/thumbs.js        Optional thumbnail cache (size-capped, can be turned off)
 start.bat / stop.bat Windows launcher: start with browser, force-stop
 public/              index.html, app.js, style.css (no build step)
-docs/screenshot.png  Web UI screenshot used in this README
-build/               Windows packaging: icon, C# tray launcher, Inno Setup script
-blood/               OpenShelf Blood: native Blood port (main.blood, src/*.blood, public/)
+docs/screenshot.png  Node.js web UI screenshot used in this README
+docs/screenshot-blood.png  OpenShelf Blood web UI screenshot used in this README
+build/               Windows packaging: icon, C# tray launchers, Inno Setup scripts (Node.js + Blood)
+blood/               OpenShelf Blood: native Blood port (main.blood, package.blood, src/*.blood, public/)
 ```
 
 ## DLNA / UPnP
@@ -286,7 +290,7 @@ Implemented: OpenShelf announces itself as a UPnP MediaServer and answers Conten
 ## Development
 
 ```sh
-node --check server.js src/*.js        # syntax check
+for f in server.js src/*.js public/app.js; do node --check "$f"; done   # syntax check
 node server.js --root <media> --port 8090   # run
 ```
 
