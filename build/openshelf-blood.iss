@@ -13,12 +13,15 @@
 ;     uninstaller. If the copy fails the JS version is left installed.
 
 #define AppName "OpenShelf Blood"
-#define AppVersion "1.2.0"
+#define AppVersion "1.2.1"
 #define AppPublisher "Marusame00"
 #define AppUrl "https://github.com/Marusame00/OpenShelf"
 #define AppExe "OpenShelf Blood.exe"
 #define ServerExe "openshelf-blood.exe"
-#define AppMutex "OpenShelf.Blood.Launcher.SingleInstance"
+; The launcher holds this mutex (OpenShelf.Blood.Launcher.SingleInstance).
+; It is not used as [Setup] AppMutex because Inno checks AppMutex before any
+; script hook, which aborted silent upgrades over a running copy; instead
+; PrepareToInstall below stops the running launcher/server from {app}.
 
 #ifndef AppIdGuid
   #define AppIdGuid "A3D9F1C7-6E2B-4B8A-9F5D-2C7E1A4B6D83"
@@ -64,7 +67,6 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 CloseApplications=yes
-AppMutex={#AppMutex}
 MinVersion=10.0
 
 [Languages]
@@ -687,6 +689,49 @@ begin
     Sleep(250);
   end;
   Err := 'the OpenShelf uninstaller did not finish';
+end;
+
+{ Stop a running OpenShelf Blood from this install folder (launcher and its
+  server, matched by executable path) so an upgrade over a running copy
+  proceeds without a manual exit. Only processes inside the app folder are
+  touched; the JS OpenShelf.exe / node.exe are never matched. }
+function StopRunningApp(out Err: String): Boolean;
+var
+  Ps, AppEsc, Tmp, OutText, Filter: String;
+  RawOut: AnsiString;
+  Code: Integer;
+begin
+  Result := False;
+  Err := '';
+  AppEsc := ExpandConstant('{app}');
+  StringChangeEx(AppEsc, '''', '''''', True);
+  Tmp := ExpandConstant('{tmp}\osblood-running.txt');
+  DeleteFile(Tmp);
+  Filter := '$d = ''' + AppEsc + '''; ' +
+    '$f = { ($_.Name -ieq ''{#AppExe}'' -or $_.Name -ieq ''{#ServerExe}'') -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($d + ''\'', [StringComparison]::OrdinalIgnoreCase) }; ' +
+    '$m = @(Get-CimInstance Win32_Process | Where-Object $f); ' +
+    'for ($i = 0; $i -lt 20 -and $m.Count -gt 0; $i++) { ' +
+    '$m | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; ' +
+    'Start-Sleep -Milliseconds 250; ' +
+    '$m = @(Get-CimInstance Win32_Process | Where-Object $f) }; ' +
+    'Set-Content -LiteralPath ''' + Tmp + ''' -Value $m.Count -Encoding ASCII';
+  Ps := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Filter + '"';
+  Exec('powershell.exe', Ps, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if LoadStringFromFile(Tmp, RawOut) then
+  begin
+    OutText := Trim(Utf8Decode(RawOut));
+    Result := (OutText = '0');
+  end;
+  DeleteFile(Tmp);
+  if not Result then Err := 'OpenShelf Blood is still running';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Err: String;
+begin
+  Result := '';
+  if not StopRunningApp(Err) then Result := Err;
 end;
 
 function InitializeSetup: Boolean;

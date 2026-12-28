@@ -134,7 +134,7 @@ notification area. Right-click it for **Open OpenShelf**, **Open app folder**,
 ### OpenShelf Blood (native build)
 
 The same server ported to Blood ships as a separate Windows release,
-[**OpenShelf Blood v1.2.0**](https://github.com/Marusame00/OpenShelf/releases/tag/blood-v1.2.0):
+[**OpenShelf Blood v1.2.1**](https://github.com/Marusame00/OpenShelf/releases/tag/blood-v1.2.1):
 
 | Build | What it is |
 |---|---|
