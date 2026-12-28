@@ -44,6 +44,10 @@ jobs:
           echo "$HOME/.blood" >> "$GITHUB_PATH"
           "$HOME/.blood/blood" --version
 
+      - name: Fetch packages
+        working-directory: blood
+        run: blood pkg fetch
+
       - name: Check
         working-directory: blood
         run: blood check
