@@ -41,6 +41,47 @@ pub fn ato_root(cwd: str, p: str) -> Root {
     Root { id: root_id_for(abs), path: abs, name: basename_or(abs) }
 }
 
+/// Serialised form stored in sortstore.json `roots` (native path, like the JS).
+pub fn root_to_json(r: Root) -> str {
+    let w = jw_new()
+    w.begin_obj()
+    w.key("id")
+    w.str_val(r.id.clone())
+    w.key("path")
+    w.str_val(from_slash(r.path.clone()))
+    w.key("name")
+    w.str_val(r.name.clone())
+    w.end_obj()
+    w.finish()
+}
+
+/// Parse a stored root object back into a Root (path normalised to slashes).
+pub fn root_from_json(cwd: str, raw: str) -> Option<Root> {
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    let out: Option<Root> = try {
+        if !(c.kind()? is .Object) { return .None }
+        let p: Option<str> = c.opt_str("path")?
+        if p is .Some(pv) {
+            if pv.len() > 0 {
+                let abs: str = path_abs(cwd, pv)
+                let id: str = match c.opt_str("id")? {
+                    .Some(v) => v,
+                    .None => root_id_for(abs.clone()),
+                }
+                let name: str = match c.opt_str("name")? {
+                    .Some(v) => v,
+                    .None => basename_or(abs.clone()),
+                }
+                return .Some(Root { id, path: abs, name })
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    out
+}
+
 pub fn parse_port_or(s: str, fallback: u16) -> u16 {
     let n: u64 = try { std.num.parse_u64(s.trim())? } catch {
         std.Malformed {} => fallback.to_u64(),
@@ -300,6 +341,27 @@ test "thumbs dir defaults under the OpenShelf-Blood data dir" {
     let cfg3 = parse_config(["--data-dir", "C:/scratch/data"], move env3, "C:/work", .None)?
     assert cfg3.thumbs_dir == "C:/custom/thumbs"
     assert cfg3.thumbs_dir_explicit
+}
+
+test "root json round trips and rejects junk" {
+    let r: Root = ato_root("C:/work", "C:/Media/Movies")
+    let raw: str = root_to_json(r.clone())
+    assert raw.starts_with("{\"id\":\"${r.id}\",\"path\":\"")
+    assert raw.ends_with("\",\"name\":\"Movies\"}")
+    let back: Option<Root> = root_from_json("C:/work", raw)
+    assert back is .Some(_)
+    let b: Root = back ?? Root { id: "", path: "", name: "" }
+    assert b.id == r.id
+    assert b.path == r.path
+    assert b.name == "Movies"
+    assert root_from_json("C:/work", "{\"name\":\"x\"}") is .None
+    assert root_from_json("C:/work", "{\"path\":\"\"}") is .None
+    assert root_from_json("C:/work", "{not json") is .None
+    assert root_from_json("C:/work", "[1,2]") is .None
+    let custom: Option<Root> = root_from_json("C:/work", "{\"path\":\"C:/Media\",\"name\":\"My Media\"}")
+    let c: Root = custom ?? Root { id: "", path: "", name: "" }
+    assert c.name == "My Media"
+    assert c.id == root_id_for("C:/Media")
 }
 
 test "config path comes from env or flag" {

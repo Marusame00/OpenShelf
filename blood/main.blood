@@ -65,6 +65,19 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
         let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })?
         let _ = std.sys.Stdio.write_out("OpenShelf (Blood) listening on http://${cfg.host}:${cfg.port}\n") ?? ()
         let store: SortStore = load(cfg.store_file.clone())
+        let declared_root_ids: Vec<str> = Vec.new()
+        let all_roots: Vec<Root> = Vec.new()
+        for i in 0..cfg.roots.len() {
+            declared_root_ids.push(cfg.roots[i].id.clone())
+            all_roots.push(cfg.roots[i].clone())
+        }
+        let stored_roots: Vec<str> = store.get_roots()
+        for i in 0..stored_roots.len() {
+            match root_from_json(cwd.clone(), stored_roots[i].clone()) {
+                .Some(r) => all_roots.push(r),
+                .None => {},
+            }
+        }
         let magick: str = std.sys.Env.var("OSHELF_MAGICK") ?? "convert"
         let thumbs: Thumbs = Thumbs.new(cfg.thumbs_dir.clone(), store.thumbs_enabled, store.thumbs_max_mb, magick)
         let (upnp_ctx, upnp_thread): (Option<UpnpCtx>, Option<std.sys.Thread<()>>) = if cfg.upnp {
@@ -82,7 +95,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
             (.None, .None)
         }
         let state: Shared<Mutex<ServerState>> = Shared.new_mutex(ServerState {
-            roots: cfg.roots,
+            cwd: cwd.clone(),
+            roots: all_roots,
+            declared_root_ids,
             public_dir,
             cache_ttl_ms: cfg.cache_ttl_ms,
             store,

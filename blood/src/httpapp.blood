@@ -1,7 +1,9 @@
 namespace openshelf
 
 pub struct ServerState {
+    pub cwd: str,
     pub roots: Vec<Root>,
+    pub declared_root_ids: Vec<str>,
     pub public_dir: str,
     pub cache_ttl_ms: u64,
     pub store: SortStore,
@@ -240,22 +242,50 @@ fn qparam(query: str, key: str) -> str {
     }
 }
 
-fn find_root(state: Shared<Mutex<ServerState>>, id: str) -> Option<Root> {
+fn find_root_in(st: ServerState, id: str) -> Option<Root> {
     if id.len() == 0 { return .None }
     let want: str = ascii_lower(to_slash(id))
-    state.with_mutex { st =>
-        let found: Option<Root> = .None
-        for i in 0..st.roots.len() {
-            if st.roots[i].id == want || ascii_lower(st.roots[i].name.clone()) == want {
-                found = .Some(Root {
-                    id: st.roots[i].id.clone(),
-                    path: st.roots[i].path.clone(),
-                    name: st.roots[i].name.clone(),
-                })
-            }
+    let found: Option<Root> = .None
+    for i in 0..st.roots.len() {
+        if st.roots[i].id == want || ascii_lower(st.roots[i].name.clone()) == want {
+            found = .Some(Root {
+                id: st.roots[i].id.clone(),
+                path: st.roots[i].path.clone(),
+                name: st.roots[i].name.clone(),
+            })
         }
-        found
     }
+    found
+}
+
+fn find_root(state: Shared<Mutex<ServerState>>, id: str) -> Option<Root> {
+    if id.len() == 0 { return .None }
+    state.with_mutex { st => find_root_in(st, id) }
+}
+
+fn find_root_by_id_in(st: ServerState, id: str) -> Option<Root> {
+    let found: Option<Root> = .None
+    for i in 0..st.roots.len() {
+        if st.roots[i].id == id {
+            found = .Some(Root {
+                id: st.roots[i].id.clone(),
+                path: st.roots[i].path.clone(),
+                name: st.roots[i].name.clone(),
+            })
+        }
+    }
+    found
+}
+
+fn write_root_json(mut w: JsonWriter, r: Root) {
+    w.begin_obj()
+    w.key("id")
+    w.str_val(r.id)
+    w.key("path")
+    w.str_val(from_slash(r.path))
+    w.key("name")
+    w.str_val(r.name)
+    w.end_obj()
 }
 
 fn dlna_features(name: str) -> str {
@@ -984,6 +1014,174 @@ fn serve_thumb(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, r: Req) needs {
     let _ = send_response(fd, 200, "image/jpeg", extra, data, head_only)
 }
 
+fn io_stat_message(kind: std.sys.IoKind, path: str) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "ENOENT: no such file or directory, stat '${path}'",
+        std.sys.IoKind.Denied => "EACCES: permission denied, stat '${path}'",
+        std.sys.IoKind.NotPermitted => "EPERM: operation not permitted, stat '${path}'",
+        std.sys.IoKind.NotDir => "ENOTDIR: not a directory, stat '${path}'",
+        _ => "EIO: i/o error, stat '${path}'",
+    }
+}
+
+/// POST /api/roots body: `{ "path": "...", "name": "..." }`. Empty body is
+/// treated like `{}` (path required), malformed JSON is BAD_JSON.
+fn parse_root_post(body: str) -> Result<(str, Option<str>), str> {
+    if body.trim().len() == 0 { return .Err("BAD_ROOT") }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let ok: bool = try {
+        if !(c.kind()? is .Object) { return .Err("BAD_ROOT") }
+        let p: Option<str> = c.opt_str("path")?
+        let n: Option<str> = c.opt_str("name")?
+        if p is .Some(pv) {
+            if pv.len() > 0 {
+                let nm: Option<str> = match n {
+                    .Some(nv) => if nv.len() > 0 { .Some(nv) } else { .None },
+                    .None => .None,
+                }
+                return .Ok((pv, nm))
+            }
+        }
+        return .Err("BAD_ROOT")
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok { return .Err("BAD_JSON") }
+    .Err("BAD_ROOT")
+}
+
+fn serve_roots(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, r: Req) needs { std.sys.Net, std.sys.Fs } {
+    let head_only: bool = r.method == "HEAD"
+    if r.method == "GET" || r.method == "HEAD" {
+        let _ = send_json(fd, 200, roots_json(state), head_only)
+        return
+    }
+    if r.method == "POST" {
+        match parse_root_post(r.body.clone()) {
+            .Err(code) => {
+                if code == "BAD_JSON" {
+                    let _ = send_json(fd, 400, error_json("BAD_JSON", "Invalid JSON"), head_only)
+                } else {
+                    let _ = send_json(fd, 400, error_json("BAD_ROOT", "path required"), head_only)
+                }
+                return
+            },
+            .Ok(parsed) => {
+                let (raw_path, name_opt) = parsed
+                let st: std.sys.Stat = try { std.sys.Fs.stat(raw_path.clone())? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        let msg: str = "Cannot access path: ${io_stat_message(kind, from_slash(raw_path.clone()))}"
+                        let _ = send_json(fd, 400, error_json("BAD_ROOT", msg), head_only)
+                        return
+                    },
+                }
+                if !(st.kind is std.sys.FileKind.Dir) {
+                    let _ = send_json(fd, 400, error_json("BAD_ROOT", "Not a directory"), head_only)
+                    return
+                }
+                let cwd: str = state.with_mutex { s => s.cwd.clone() }
+                let abs: str = path_abs(cwd, raw_path.clone())
+                let name: str = match name_opt {
+                    .Some(n) => n,
+                    .None => basename_or(abs.clone()),
+                }
+                let root: Root = Root { id: root_id_for(abs.clone()), path: abs.clone(), name: name.clone() }
+                let outcome: Result<Option<Root>, ()> = state.with_mutex { mut s =>
+                    let matched: Option<Root> = find_root_in(s, root.id.clone())
+                    let add_ok: bool = if matched is .None {
+                        let raw_json: str = root_to_json(root.clone())
+                        let ok: bool = try { s.store.add_root(raw_json)?; true } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if ok { s.roots.push(root.clone()) }
+                        ok
+                    } else {
+                        true
+                    }
+                    if !add_ok {
+                        .Err(())
+                    } else {
+                        .Ok(find_root_by_id_in(s, root.id.clone()))
+                    }
+                }
+                match outcome {
+                    .Err(_) => {
+                        let _ = send_json(fd, 500, error_json("EIO", "Cannot save roots"), head_only)
+                    },
+                    .Ok(found) => {
+                        let w = jw_new()
+                        w.begin_obj()
+                        match found {
+                            .Some(rt) => {
+                                w.key("root")
+                                write_root_json(mut w, rt)
+                            },
+                            .None => {},
+                        }
+                        w.end_obj()
+                        let _ = send_json(fd, 201, w.finish(), head_only)
+                    },
+                }
+                return
+            },
+        }
+    }
+    if r.method == "DELETE" {
+        let id: str = ascii_lower(to_slash(qparam(r.query, "id")))
+        if id.len() == 0 {
+            let _ = send_json(fd, 400, error_json("BAD_ROOT", "id required"), head_only)
+            return
+        }
+        let declared: bool = state.with_mutex { s => s.declared_root_ids.contains(id.clone()) }
+        if declared {
+            let _ = send_json(fd, 400, error_json("CONFIG_ROOT", "Root is declared in config; remove it there"), head_only)
+            return
+        }
+        let outcome: Result<bool, ()> = state.with_mutex { mut s =>
+            let flush_ok: bool = try { s.store.remove_root(id.clone())?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !flush_ok {
+                .Err(())
+            } else {
+                let idx: Option<u64> = find_root_index_by_id(s, id.clone())
+                match idx {
+                    .Some(i) => {
+                        let next: Vec<Root> = Vec.new()
+                        for k in 0..s.roots.len() {
+                            if k != i { next.push(s.roots[k].clone()) }
+                        }
+                        s.roots = next
+                        .Ok(true)
+                    },
+                    .None => .Ok(false),
+                }
+            }
+        }
+        match outcome {
+            .Err(_) => {
+                let _ = send_json(fd, 500, error_json("EIO", "Cannot save roots"), head_only)
+            },
+            .Ok(false) => {
+                let _ = send_json(fd, 404, error_json("NOT_FOUND", "No such root"), head_only)
+            },
+            .Ok(true) => {
+                let _ = send_json(fd, 200, "{\"ok\":true}", head_only)
+            },
+        }
+        return
+    }
+    let _ = send_json(fd, 405, error_json("METHOD", "Use POST or DELETE"), head_only)
+}
+
+fn find_root_index_by_id(st: ServerState, id: str) -> Option<u64> {
+    let idx: Option<u64> = .None
+    for i in 0..st.roots.len() {
+        if st.roots[i].id == id { idx = .Some(i) }
+    }
+    idx
+}
+
 fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random } {
     let req: Option<Req> = read_request(fd)
     let .Some(r) = req else {
@@ -1007,8 +1205,8 @@ fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library
         }
         return
     }
-    if r.path == "/api/roots" && r.method == "GET" {
-        let _ = send_json(fd, 200, roots_json(state), head_only)
+    if r.path == "/api/roots" {
+        serve_roots(fd, state, r)
         return
     }
     if r.path == "/api/browse" && (r.method == "GET" || r.method == "HEAD") {
@@ -1060,8 +1258,10 @@ fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library
 
 fn release_state(move state: Shared<Mutex<ServerState>>) {
     Shared.release_mutex_with(move state) { move v =>
-        let ServerState { roots, public_dir, cache_ttl_ms, store, upnp, thumbs } = move v
+        let ServerState { cwd, roots, declared_root_ids, public_dir, cache_ttl_ms, store, upnp, thumbs } = move v
+        let _ = cwd
         let _ = roots
+        let _ = declared_root_ids
         let _ = public_dir
         let _ = cache_ttl_ms
         let _ = store
@@ -1076,4 +1276,36 @@ pub fn handle_conn(move arg: ConnArg) needs { std.sys.Net, std.sys.Fs, std.sys.C
     std.sys.Net.close_quiet(move fd)
     Library.release_handle(move lib)
     release_state(move state)
+}
+
+test "root post body parsing mirrors the JS validation" {
+    let ok: Result<(str, Option<str>), str> = parse_root_post("{\"path\":\"C:/Media/Movies\"}")
+    match ok {
+        .Ok(v) => {
+            assert v.0 == "C:/Media/Movies"
+            assert v.1 is .None
+        },
+        .Err(_) => assert false,
+    }
+    let named: Result<(str, Option<str>), str> = parse_root_post("{\"path\":\"C:/Media\",\"name\":\"My Media\"}")
+    match named {
+        .Ok(v) => {
+            assert v.0 == "C:/Media"
+            assert v.1 == .Some("My Media")
+        },
+        .Err(_) => assert false,
+    }
+    let empty_name: Result<(str, Option<str>), str> = parse_root_post("{\"path\":\"C:/Media\",\"name\":\"\"}")
+    match empty_name {
+        .Ok(v) => assert v.1 is .None,
+        .Err(_) => assert false,
+    }
+    assert parse_root_post("") == .Err("BAD_ROOT")
+    assert parse_root_post("{}") == .Err("BAD_ROOT")
+    assert parse_root_post("{\"path\":\"\"}") == .Err("BAD_ROOT")
+    assert parse_root_post("{\"path\":null}") == .Err("BAD_ROOT")
+    assert parse_root_post("[1,2]") == .Err("BAD_ROOT")
+    assert parse_root_post("{not json") == .Err("BAD_JSON")
+    assert parse_root_post("{\"path\":") == .Err("BAD_JSON")
+    assert io_stat_message(std.sys.IoKind.NotFound, "C:/nope") == "ENOENT: no such file or directory, stat 'C:/nope'"
 }
