@@ -133,16 +133,24 @@ notification area. Right-click it for **Open OpenShelf**, **Open app folder**,
 
 ### OpenShelf Blood (native build)
 
-The same server ported to Blood ships as a separate Windows release,
+The same server ported to Blood ships as a separate release,
 [**OpenShelf Blood v1.2.1**](https://github.com/Marusame00/OpenShelf/releases/tag/blood-v1.2.1):
 
-| Build | What it is |
-|---|---|
-| `OpenShelf-Blood-<version>-setup-win-x64.exe` | Per-user installer (no admin): `%LOCALAPPDATA%\Programs\OpenShelf Blood`, Start Menu + desktop shortcut, own uninstall entry. |
-| `OpenShelf-Blood-<version>-portable-win-x64.zip` | Unzip anywhere and run `OpenShelf Blood.exe`. No Node bundled. |
+| Build | Platform | What it is |
+|---|---|---|
+| `OpenShelf-Blood-<version>-setup-win-x64.exe` | Windows | Per-user installer (no admin): `%LOCALAPPDATA%\Programs\OpenShelf Blood`, Start Menu + desktop shortcut, own uninstall entry. |
+| `OpenShelf-Blood-<version>-portable-win-x64.zip` | Windows | Unzip anywhere and run `OpenShelf Blood.exe`. No Node bundled. |
+| `OpenShelf-Blood-<version>-linux-x64.tar.gz` | Linux x86_64 (experimental) | Extract anywhere and run `./openshelf --root <folder>`. Needs glibc 2.34+; thumbnails need ImageMagick (`convert`, or `OSHELF_MAGICK`). Data folder `~/.local/share/OpenShelf-Blood`. |
+| `OpenShelf-Blood-<version>-macos-arm64.tar.gz` | macOS 15+ Apple silicon (experimental) | Extract, then double-click `Start OpenShelf Blood.command` (opens `http://localhost:8095`; closing the Terminal window stops it). Thumbnails use the built-in `sips`, nothing else to install. Data folder `~/Library/Application Support/OpenShelf-Blood`. No Intel Mac build. |
 
+- The macOS archive is not notarized by Apple, so the first launch is blocked
+  by Gatekeeper: open **System Settings → Privacy & Security**, scroll to
+  **Security**, click **Open Anyway** next to the message about
+  `Start OpenShelf Blood.command`, enter your password and confirm. That
+  allows this app only; do not disable Gatekeeper. `READ ME FIRST.txt` in the
+  archive walks through it.
 - Runs on port **8095** with its own data folder `%LOCALAPPDATA%\OpenShelf-Blood`
-  (store, thumbnails, logs) and its own tray launcher/mutex, so it can run next
+  on Windows (store, thumbnails, logs) and its own tray launcher/mutex, so it can run next
   to the JavaScript OpenShelf (port 8090) without touching it.
 - If the JavaScript OpenShelf is installed, the installer offers to **replace**
   it: library folders, sort settings and thumbnail settings are copied into the
@@ -294,7 +302,9 @@ for f in server.js src/*.js public/app.js; do node --check "$f"; done   # syntax
 node server.js --root <media> --port 8090   # run
 ```
 
-OpenShelf Blood (Windows build only; Linux has not been run):
+OpenShelf Blood (Windows, Linux and macOS builds; Linux and macOS are
+experimental and built in CI by `.github/workflows/blood-linux.yml` and
+`.github/workflows/blood-macos.yml`):
 
 ```sh
 cd blood && blood build            # -> blood/openshelf.exe (Blood 0.0.25 toolchain)
@@ -304,7 +314,8 @@ blood test --engine vm             # pure tests (disk tests need native)
 `blood build` needs Clang 16+, `lld-link`, MSVC C++ libraries and the Windows
 SDK; if the linker reports `could not open 'msvcrt.lib'`, set `LIB` to the VS
 Build Tools and Windows SDK `lib` folders. Packaging (tray launcher, portable
-zip, installer) is described in `AGENTS.md`.
+zip, installer) is described in `AGENTS.md`; the Linux and macOS archives are
+packaged by their workflows using `blood/ci/smoke.sh`.
 
 ## Roadmap (not v1)
 
