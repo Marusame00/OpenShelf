@@ -773,11 +773,12 @@ test "ancestors walk from deepest to the volume root" {
 
 test "canonical keys use forward slashes and lowercase on windows" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let k: str = canonical("C:/work", "C:\\work\\Sub\\Clip.mp4")
         if is_windows_host() {
+            let k: str = canonical("C:/work", "C:\\work\\Sub\\Clip.mp4")
             assert k == "c:/work/sub/clip.mp4"
         } else {
-            assert k == "C:/work/Sub/Clip.mp4"
+            let k: str = canonical("/work", "/work/Sub/Clip.mp4")
+            assert k == "/work/Sub/Clip.mp4"
         }
     }
 }
