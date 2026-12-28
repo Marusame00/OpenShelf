@@ -297,13 +297,19 @@ fn strip_leading_slashes(s: str) -> str {
 
 /// Join `rel` under `root_path` and reject anything that escapes the root.
 /// Mirrors the JS guard: backslashes normalise, `..` collapses, comparison is
-/// case-insensitive on every platform.
+/// case-insensitive on Windows only (Linux paths are case-sensitive, so a
+/// case-insensitive prefix check would let `../media/x` escape `/Media`).
 pub fn resolve_within(root_path: str, rel: str) -> Result<str, str> {
     let root: str = path_normalize(root_path)
     let cleaned_rel: str = strip_leading_slashes(to_slash(rel))
     let joined: str = path_abs(root, cleaned_rel)
     let prefix: str = if root.ends_with("/") { root.clone() } else { std.text.concat(root, "/") }
-    if eq_ci(joined, root) || starts_with_ci(joined, prefix) {
+    let inside: bool = if is_windows_host() {
+        eq_ci(joined.clone(), root.clone()) || starts_with_ci(joined.clone(), prefix.clone())
+    } else {
+        joined == root || joined.starts_with(prefix.clone())
+    }
+    if inside {
         .Ok(joined)
     } else {
         .Err("EACCES")
@@ -509,17 +515,23 @@ test "manual order keeps named sequence and appends the rest naturally" {
 }
 
 test "resolve within rejects traversal and normalises separators" {
-    assert resolve_within("C:/Media", "Movies/a.mp4") == .Ok("C:/Media/Movies/a.mp4")
-    assert resolve_within("C:/Media", "Movies\\a.mp4") == .Ok("C:/Media/Movies/a.mp4")
-    assert resolve_within("C:/Media", "") == .Ok("C:/Media")
-    assert resolve_within("C:/Media", ".") == .Ok("C:/Media")
-    assert resolve_within("C:/Media", "Movies/../a.mp4") == .Ok("C:/Media/a.mp4")
-    assert resolve_within("C:/Media", "../secret.txt") == .Err("EACCES")
-    assert resolve_within("C:/Media", "Movies/../../secret.txt") == .Err("EACCES")
-    assert resolve_within("C:/Media", "..\\secret.txt") == .Err("EACCES")
-    assert resolve_within("C:/Media", "/etc/passwd") == .Ok("C:/Media/etc/passwd")
-    assert resolve_within("C:/Media", "C:/Windows/win.ini") == .Err("EACCES")
-    assert resolve_within("C:/Media", "C:/Media2/x") == .Err("EACCES")
+    let root: str = if is_windows_host() { "C:/Media" } else { "/Media" }
+    assert resolve_within(root.clone(), "Movies/a.mp4") == .Ok(path_join(root.clone(), "Movies/a.mp4"))
+    assert resolve_within(root.clone(), "Movies\\a.mp4") == .Ok(path_join(root.clone(), "Movies/a.mp4"))
+    assert resolve_within(root.clone(), "") == .Ok(root.clone())
+    assert resolve_within(root.clone(), ".") == .Ok(root.clone())
+    assert resolve_within(root.clone(), "Movies/../a.mp4") == .Ok(path_join(root.clone(), "a.mp4"))
+    assert resolve_within(root.clone(), "../secret.txt") == .Err("EACCES")
+    assert resolve_within(root.clone(), "Movies/../../secret.txt") == .Err("EACCES")
+    assert resolve_within(root.clone(), "..\\secret.txt") == .Err("EACCES")
+    assert resolve_within(root.clone(), "/etc/passwd") == .Ok(path_join(root.clone(), "etc/passwd"))
+    if is_windows_host() {
+        assert resolve_within(root.clone(), "C:/Windows/win.ini") == .Err("EACCES")
+        assert resolve_within(root.clone(), "C:/Media2/x") == .Err("EACCES")
+    } else {
+        assert resolve_within(root.clone(), "/Media2/x") == .Ok(path_join(root.clone(), "Media2/x"))
+        assert resolve_within(root.clone(), "../media/secret.txt") == .Err("EACCES")
+    }
 }
 
 test "library lists, caches by mtime and invalidates" {

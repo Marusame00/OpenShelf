@@ -272,9 +272,18 @@ Example:
 """
 }
 
+fn test_cwd() -> str {
+    if is_windows_host() { "C:/work" } else { "/work" }
+}
+
+fn test_abs(win: str, unix: str) -> str {
+    if is_windows_host() { win.clone() } else { unix.clone() }
+}
+
 test "config defaults and flag precedence" {
     let env = EnvVars { localappdata: .Some("C:/Users/ada/AppData/Local"), home: .Some("C:/Users/ada") }
-    let cfg = parse_config([], move env, "C:/work", .None)?
+    let cwd: str = test_cwd()
+    let cfg = parse_config([], move env, cwd.clone(), .None)?
     assert cfg.host == "0.0.0.0"
     assert cfg.port == 8095
     assert cfg.cache_ttl_ms == 30000
@@ -286,82 +295,94 @@ test "config defaults and flag precedence" {
     assert cfg.store_file == path_join(cfg.data_dir, "sortstore.json")
     assert cfg.upnp
     assert cfg.roots.len() == 1
-    assert cfg.roots[0].path == "C:/work"
+    assert cfg.roots[0].path == cwd
     assert cfg.roots[0].name == "work"
 }
 
 test "explicit store file keeps its directory as the default data dir" {
     let env = EnvVars { localappdata: .Some("C:/Users/ada/AppData/Local"), home: .Some("C:/Users/ada") }
-    let cfg = parse_config(["--store", "C:/data/s.json"], move env, "C:/work", .None)?
-    assert cfg.store_file == "C:/data/s.json"
-    assert cfg.data_dir == "C:/data"
+    let store: str = test_abs("C:/data/s.json", "/data/s.json")
+    let cfg = parse_config(["--store", store.clone()], move env, test_cwd(), .None)?
+    assert cfg.store_file == store
+    assert cfg.data_dir == test_abs("C:/data", "/data")
 }
 
 test "config file overrides env and flags override the file" {
     let env = EnvVars { host: .Some("127.0.0.1"), port: .Some("7000"), upnp: .Some("off") }
-    let text = r#"{"host":"10.0.0.2","port":7100,"roots":["C:/media","C:/music"],"cacheTtlMs":5000,"storeFile":"C:/data/store.json","thumbsDir":"C:/thumbs","upnp":true}"#
-    let cfg = parse_config(["--port", "7200", "--root", "D:/extra"], move env, "C:/work", .Some(text))?
+    let media: str = test_abs("C:/media", "/media")
+    let music: str = test_abs("C:/music", "/music")
+    let store: str = test_abs("C:/data/store.json", "/data/store.json")
+    let thumbs: str = test_abs("C:/thumbs", "/thumbs")
+    let extra: str = test_abs("D:/extra", "/extra")
+    let text: str = "{\"host\":\"10.0.0.2\",\"port\":7100,\"roots\":[\"${media}\",\"${music}\"],\"cacheTtlMs\":5000,\"storeFile\":\"${store}\",\"thumbsDir\":\"${thumbs}\",\"upnp\":true}"
+    let cfg = parse_config(["--port", "7200", "--root", extra.clone()], move env, test_cwd(), .Some(text))?
     assert cfg.host == "10.0.0.2"
     assert cfg.port == 7200
     assert cfg.cache_ttl_ms == 5000
-    assert cfg.store_file == "C:/data/store.json"
-    assert cfg.data_dir == "C:/data"
-    assert cfg.thumbs_dir == "C:/thumbs"
+    assert cfg.store_file == store
+    assert cfg.data_dir == test_abs("C:/data", "/data")
+    assert cfg.thumbs_dir == thumbs
     assert cfg.thumbs_dir_explicit
     assert cfg.upnp
     assert cfg.roots.len() == 3
-    assert cfg.roots[0].path == "C:/media"
-    assert cfg.roots[1].path == "C:/music"
-    assert cfg.roots[2].path == "D:/extra"
-    assert cfg.roots[0].id == root_id_for("C:/media")
+    assert cfg.roots[0].path == media
+    assert cfg.roots[1].path == music
+    assert cfg.roots[2].path == extra
+    assert cfg.roots[0].id == root_id_for(media)
 }
 
 test "config file object roots keep their name" {
     let env = EnvVars {}
-    let text = r#"{"roots":[{"path":"C:/media/movies","name":"Movies"}]}"#
-    let cfg = parse_config([], move env, "C:/work", .Some(text))?
+    let movies: str = test_abs("C:/media/movies", "/media/movies")
+    let text: str = "{\"roots\":[{\"path\":\"${movies}\",\"name\":\"Movies\"}]}"
+    let cfg = parse_config([], move env, test_cwd(), .Some(text))?
     assert cfg.roots.len() == 1
     assert cfg.roots[0].name == "Movies"
-    assert cfg.roots[0].path == "C:/media/movies"
+    assert cfg.roots[0].path == movies
 }
 
 test "thumbs dir defaults under the OpenShelf-Blood data dir" {
     let env = EnvVars { localappdata: .Some("C:/Users/ada/AppData/Local"), home: .Some("C:/Users/ada") }
-    let cfg = parse_config([], move env, "C:/work", .None)?
+    let cfg = parse_config([], move env, test_cwd(), .None)?
     assert !cfg.thumbs_dir_explicit
     if is_windows_host() {
         assert cfg.thumbs_dir == "C:/Users/ada/AppData/Local/OpenShelf-Blood/thumbs"
     } else {
         assert cfg.thumbs_dir == "C:/Users/ada/.local/share/OpenShelf-Blood/thumbs"
     }
+    let scratch: str = test_abs("C:/scratch/data", "/scratch/data")
     let env2 = EnvVars {}
-    let cfg2 = parse_config(["--data-dir", "C:/scratch/data"], move env2, "C:/work", .None)?
-    assert cfg2.thumbs_dir == "C:/scratch/data/thumbs"
-    let env3 = EnvVars { thumbs: .Some("C:/custom/thumbs") }
-    let cfg3 = parse_config(["--data-dir", "C:/scratch/data"], move env3, "C:/work", .None)?
-    assert cfg3.thumbs_dir == "C:/custom/thumbs"
+    let cfg2 = parse_config(["--data-dir", scratch.clone()], move env2, test_cwd(), .None)?
+    assert cfg2.thumbs_dir == path_join(scratch.clone(), "thumbs")
+    let custom: str = test_abs("C:/custom/thumbs", "/custom/thumbs")
+    let env3 = EnvVars { thumbs: .Some(custom.clone()) }
+    let cfg3 = parse_config(["--data-dir", scratch.clone()], move env3, test_cwd(), .None)?
+    assert cfg3.thumbs_dir == custom
     assert cfg3.thumbs_dir_explicit
 }
 
 test "root json round trips and rejects junk" {
-    let r: Root = ato_root("C:/work", "C:/Media/Movies")
+    let cwd: str = test_cwd()
+    let movies: str = test_abs("C:/Media/Movies", "/Media/Movies")
+    let media: str = test_abs("C:/Media", "/Media")
+    let r: Root = ato_root(cwd.clone(), movies.clone())
     let raw: str = root_to_json(r.clone())
     assert raw.starts_with("{\"id\":\"${r.id}\",\"path\":\"")
     assert raw.ends_with("\",\"name\":\"Movies\"}")
-    let back: Option<Root> = root_from_json("C:/work", raw)
+    let back: Option<Root> = root_from_json(cwd.clone(), raw)
     assert back is .Some(_)
     let b: Root = back ?? Root { id: "", path: "", name: "" }
     assert b.id == r.id
     assert b.path == r.path
     assert b.name == "Movies"
-    assert root_from_json("C:/work", "{\"name\":\"x\"}") is .None
-    assert root_from_json("C:/work", "{\"path\":\"\"}") is .None
-    assert root_from_json("C:/work", "{not json") is .None
-    assert root_from_json("C:/work", "[1,2]") is .None
-    let custom: Option<Root> = root_from_json("C:/work", "{\"path\":\"C:/Media\",\"name\":\"My Media\"}")
+    assert root_from_json(cwd.clone(), "{\"name\":\"x\"}") is .None
+    assert root_from_json(cwd.clone(), "{\"path\":\"\"}") is .None
+    assert root_from_json(cwd.clone(), "{not json") is .None
+    assert root_from_json(cwd.clone(), "[1,2]") is .None
+    let custom: Option<Root> = root_from_json(cwd.clone(), "{\"path\":\"${media}\",\"name\":\"My Media\"}")
     let c: Root = custom ?? Root { id: "", path: "", name: "" }
     assert c.name == "My Media"
-    assert c.id == root_id_for("C:/Media")
+    assert c.id == root_id_for(media)
 }
 
 test "config path comes from env or flag" {
