@@ -225,6 +225,128 @@ fn roots_json(state: Shared<Mutex<ServerState>>) -> str {
     w.finish()
 }
 
+fn qparam(query: str, key: str) -> str {
+    try { std.url.query_param(query, key)? } catch {
+        std.NotFound { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+fn find_root(state: Shared<Mutex<ServerState>>, id: str) -> Option<Root> {
+    if id.len() == 0 { return .None }
+    let want: str = ascii_lower(to_slash(id))
+    state.with_mutex { st =>
+        let found: Option<Root> = .None
+        for i in 0..st.roots.len() {
+            if st.roots[i].id == want || ascii_lower(st.roots[i].name.clone()) == want {
+                found = .Some(Root {
+                    id: st.roots[i].id.clone(),
+                    path: st.roots[i].path.clone(),
+                    name: st.roots[i].name.clone(),
+                })
+            }
+        }
+        found
+    }
+}
+
+fn dlna_features(name: str) -> str {
+    let ext: str = path_ext_lower(name)
+    let is_image: bool = classify(name, false) is Kind.Image
+    let pn: str = ""
+    if ext == ".jpg" || ext == ".jpeg" { pn = "JPEG_LRG" }
+    else if ext == ".png" { pn = "PNG_LRG" }
+    let flags: str = if is_image { "00D00000000000000000000000000000" } else { "01700000000000000000000000000000" }
+    if is_image && pn.len() > 0 {
+        "DLNA.ORG_PN=${pn};DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=${flags}"
+    } else {
+        "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=${flags}"
+    }
+}
+
+fn serve_stream(fd: std.os.Fd, abs: str, r: Req) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let head_only: bool = r.method == "HEAD"
+    let st: std.sys.Stat = try { std.sys.Fs.stat(abs)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = send_json(fd, 404, error_json("ENOENT", "File not found or unreadable"), head_only)
+            return
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        let _ = send_json(fd, 400, error_json("NOT_A_FILE", "Path is not a file"), head_only)
+        return
+    }
+    let size: u64 = st.len
+    let mtime: str = http.format_date(st.modified)
+    let ctype: str = media_type(abs)
+    if size == 0 {
+        let extra0: str = "Last-Modified: ${mtime}\r\nAccept-Ranges: bytes\r\nCache-Control: no-transform\r\n"
+        let _ = send_response(fd, 200, ctype, extra0, b"", head_only)
+        return
+    }
+    let is_image: bool = classify(abs, false) is Kind.Image
+    let mode: str = if is_image { "Interactive" } else { "Streaming" }
+    let base_extra: str = "Last-Modified: ${mtime}\r\nAccept-Ranges: bytes\r\nCache-Control: no-transform\r\ntransferMode.dlna.org: ${mode}\r\ncontentFeatures.dlna.org: ${dlna_features(abs)}\r\n"
+    let status: u16 = 200
+    let start: u64 = 0
+    let end: u64 = size
+    let extra: str = base_extra.clone()
+    if r.range is .Some(rh) {
+        let if_range_ok: bool = match r.if_range {
+            .Some(ir) => ir == mtime,
+            .None => true,
+        }
+        if if_range_ok {
+            match http.parse_byte_range(rh, size) {
+                .None => {},
+                .Ignore => {},
+                .Unsatisfiable => {
+                    let cr: str = "Content-Range: bytes */${size}\r\n"
+                    let _ = send_response(fd, 416, "application/json; charset=utf-8", cr, error_json("RANGE_NOT_SATISFIABLE", "Requested range not satisfiable"), head_only)
+                    return
+                },
+                .Satisfied(br) => {
+                    status = 206
+                    start = br.start
+                    end = br.end
+                    extra = "Content-Range: bytes ${start}-${end - 1}/${size}\r\n${base_extra}"
+                },
+            }
+        }
+    }
+    let len: u64 = end - start
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_str(" ")
+    out.push_str(status_text(status))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(ctype)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(len)
+    out.push_str("\r\nConnection: close\r\n")
+    out.push_str(extra)
+    out.push_str("\r\n")
+    if !send_all(fd, out.view_of()) { return }
+    if head_only { return }
+    let file: std.os.Fd = try { std.sys.Fs.open(abs, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let chunk: u64 = 65536
+    let pos: u64 = start
+    while pos < end {
+        let want: u64 = std.num.min(chunk, end - pos)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+        let got: u64 = try { std.sys.Fs.read_at(file, pos, want, mut buf)? } catch {
+            std.sys.IoError { .. } => return,
+        }
+        if got == 0 { return }
+        if !send_all(fd, buf.view_of()) { return }
+        pos += got
+    }
+}
+
 fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let req: Option<Req> = read_request(fd)
     let .Some(r) = req else {
@@ -250,6 +372,34 @@ fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>) needs { std.
     }
     if r.path == "/api/roots" && r.method == "GET" {
         let _ = send_json(fd, 200, roots_json(state), head_only)
+        return
+    }
+    if r.path == "/api/stream" && (r.method == "GET" || r.method == "HEAD") {
+        let root_id: str = qparam(r.query, "root")
+        let root: Option<Root> = find_root(state, root_id)
+        if root is .None {
+            let _ = send_json(fd, 400, error_json("UNKNOWN_ROOT", "Unknown root"), head_only)
+            return
+        }
+        let root_path: str = match root {
+            .Some(rt) => rt.path,
+            .None => "",
+        }
+        let rel: str = qparam(r.query, "path")
+        match resolve_within(root_path, rel) {
+            .Ok(abs) => serve_stream(fd, abs, r),
+            .Err(_) => {
+                let _ = send_json(fd, 403, error_json("EACCES", "Path escapes root"), head_only)
+            },
+        }
+        return
+    }
+    if r.path == "/api/thumbs" && r.method == "GET" {
+        let _ = send_json(fd, 200, "{\"enabled\":false,\"maxMb\":300,\"bytes\":0,\"files\":0}", head_only)
+        return
+    }
+    if r.path == "/api/thumb" {
+        let _ = send_json(fd, 404, error_json("NO_THUMB", "No thumbnail available"), head_only)
         return
     }
     let _ = send_json(fd, 404, error_json("NOT_FOUND", "No such route"), head_only)
