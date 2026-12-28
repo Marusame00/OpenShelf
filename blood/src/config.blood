@@ -88,17 +88,27 @@ pub fn default_thumbs_dir(move env: EnvVars) -> str {
     }
 }
 
+pub fn default_data_dir(env: EnvVars) -> str {
+    let home: str = env_non_empty(env.home.clone()) ?? ""
+    if is_windows_host() {
+        let base: str = env_non_empty(env.localappdata.clone()) ?? path_join(path_join(home, "AppData"), "Local")
+        path_join(base, "OpenShelf-Blood")
+    } else {
+        path_join(path_join(path_join(home, ".local"), "share"), "OpenShelf-Blood")
+    }
+}
+
 pub fn parse_config(argv: [str], move env: EnvVars, cwd: str, config_text: Option<str>) -> Config fails { std.Malformed, std.json.Bad } {
     let host: str = env_non_empty(env.host.clone()) ?? "0.0.0.0"
     let port: u16 = match env_non_empty(env.port.clone()) {
-        .Some(s) => parse_port_or(s, 8090u16),
-        .None => 8090u16,
+        .Some(s) => parse_port_or(s, 8095u16),
+        .None => 8095u16,
     }
     let cache_ttl_ms: u64 = match env_non_empty(env.cache_ttl.clone()) {
         .Some(s) => parse_u64_or(s, 30000u64),
         .None => 30000u64,
     }
-    let store_file: str = env_non_empty(env.store.clone()) ?? "sortstore.json"
+    let store_opt: Option<str> = env_non_empty(env.store.clone())
     let data_dir: Option<str> = env_non_empty(env.data.clone())
     let thumbs_dir: Option<str> = env_non_empty(env.thumbs.clone())
     let upnp: bool = match env_non_empty(env.upnp.clone()) {
@@ -116,7 +126,7 @@ pub fn parse_config(argv: [str], move env: EnvVars, cwd: str, config_text: Optio
             if v <= 65535 { port = v.to_u16() }
         }
         if c.opt_u64("cacheTtlMs")? is .Some(v) { cache_ttl_ms = v }
-        if c.opt_str("storeFile")? is .Some(v) { store_file = v }
+        if c.opt_str("storeFile")? is .Some(v) { store_opt = .Some(v) }
         if c.opt_str("dataDir")? is .Some(v) { data_dir = .Some(v) }
         if c.opt_str("thumbsDir")? is .Some(v) { thumbs_dir = .Some(v) }
         if c.opt_bool("upnp")? is .Some(v) { upnp = v }
@@ -156,7 +166,7 @@ pub fn parse_config(argv: [str], move env: EnvVars, cwd: str, config_text: Optio
         } else if f == "--cache-ttl" {
             if i + 1 < argv.len() { cache_ttl_ms = parse_u64_or(argv[i + 1], cache_ttl_ms); i += 1 }
         } else if f == "--store" {
-            if i + 1 < argv.len() { store_file = argv[i + 1].clone(); i += 1 }
+            if i + 1 < argv.len() { store_opt = .Some(argv[i + 1].clone()); i += 1 }
         } else if f == "--data-dir" {
             if i + 1 < argv.len() { data_dir = .Some(argv[i + 1].clone()); i += 1 }
         } else if f == "--thumbs-dir" {
@@ -171,10 +181,14 @@ pub fn parse_config(argv: [str], move env: EnvVars, cwd: str, config_text: Optio
 
     let resolved_data_dir: str = match data_dir {
         .Some(d) => path_abs(cwd, d),
-        .None => path_parent(path_abs(cwd, store_file)) ?? cwd.clone(),
+        .None => match store_opt {
+            .Some(s) => path_parent(path_abs(cwd, s)) ?? default_data_dir(env),
+            .None => default_data_dir(env),
+        },
     }
-    if store_file.len() == 0 {
-        store_file = path_abs(cwd, path_join(resolved_data_dir, "sortstore.json"))
+    let store_file: str = match store_opt {
+        .Some(s) => s,
+        .None => path_join(resolved_data_dir, "sortstore.json"),
     }
     let thumbs_explicit: bool = thumbs_dir is .Some(_)
     let resolved_thumbs: str = match thumbs_dir {
@@ -207,33 +221,46 @@ OpenShelf — self-hosted media server (no transcoding, optional thumbnail cache
 Usage: openshelf [flags]
 
   --root <path>     Add a library root folder (repeatable; required in v1)
-  --port <n>        HTTP port              (default 8090, env OSHELF_PORT)
+  --port <n>        HTTP port              (default 8095, env OSHELF_PORT)
   --host <addr>     Bind address           (default 0.0.0.0, env OSHELF_HOST)
   --config <file>   JSON config file with keys: host, port, roots, cacheTtlMs,
                     storeFile, dataDir, thumbsDir
   --cache-ttl <ms>  Directory cache lifetime (default 30000)
-  --store <file>    Sort-preference store file (default sortstore.json)
-  --data-dir <dir>  Directory for runtime files (default: store's dir)
+  --store <file>    Sort-preference store file (default <data-dir>/sortstore.json)
+  --data-dir <dir>  Directory for runtime files (default: per-user data dir,
+                    %LOCALAPPDATA%/OpenShelf-Blood on Windows,
+                    ~/.local/share/OpenShelf-Blood on Linux)
   --thumbs-dir <dir> Thumbnail cache folder (default: per-user cache dir)
   -h, --help        Show this help
 
 Example:
-  openshelf --root "C:/Media/Movies" --root "C:/Media/Music" --port 8090
+  openshelf --root "C:/Media/Movies" --root "C:/Media/Music" --port 8095
 """
 }
 
 test "config defaults and flag precedence" {
-    let env = EnvVars {}
+    let env = EnvVars { localappdata: .Some("C:/Users/ada/AppData/Local"), home: .Some("C:/Users/ada") }
     let cfg = parse_config([], move env, "C:/work", .None)?
     assert cfg.host == "0.0.0.0"
-    assert cfg.port == 8090
+    assert cfg.port == 8095
     assert cfg.cache_ttl_ms == 30000
-    assert cfg.store_file == "sortstore.json"
-    assert cfg.data_dir == "C:/work"
+    if is_windows_host() {
+        assert cfg.data_dir == "C:/Users/ada/AppData/Local/OpenShelf-Blood"
+    } else {
+        assert cfg.data_dir == "C:/Users/ada/.local/share/OpenShelf-Blood"
+    }
+    assert cfg.store_file == path_join(cfg.data_dir, "sortstore.json")
     assert cfg.upnp
     assert cfg.roots.len() == 1
     assert cfg.roots[0].path == "C:/work"
     assert cfg.roots[0].name == "work"
+}
+
+test "explicit store file keeps its directory as the default data dir" {
+    let env = EnvVars { localappdata: .Some("C:/Users/ada/AppData/Local"), home: .Some("C:/Users/ada") }
+    let cfg = parse_config(["--store", "C:/data/s.json"], move env, "C:/work", .None)?
+    assert cfg.store_file == "C:/data/s.json"
+    assert cfg.data_dir == "C:/data"
 }
 
 test "config file overrides env and flags override the file" {
