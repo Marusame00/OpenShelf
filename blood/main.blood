@@ -48,7 +48,7 @@ fn resolve_public_dir(cwd: str) -> str needs { std.sys.Fs, std.sys.Process } {
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Threads, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    provide { std.sys.Host, std.sys.Threads.Live } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Ws2Bind } {
         let argv: Vec<str> = std.os.args()
         let cwd: str = std.sys.Fs.resolve(".")?
         let cfg_text: Option<str> = match config_path_from(argv, move read_env()) {
