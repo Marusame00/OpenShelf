@@ -1,0 +1,263 @@
+namespace openshelf
+
+pub struct ServerState {
+    pub roots: Vec<Root>,
+    pub public_dir: str,
+    pub cache_ttl_ms: u64,
+}
+
+pub struct ConnArg {
+    pub fd: std.os.Fd,
+    pub state: Shared<Mutex<ServerState>>,
+}
+
+struct Req {
+    method: str,
+    path: str,
+    query: str,
+    range: Option<str>,
+    if_range: Option<str>,
+    content_length: u64,
+    body: str,
+}
+
+fn find_header_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 4 { return .None }
+    let i: u64 = 0
+    while i + 3 < bytes.len() {
+        if bytes[i] == 13 && bytes[i + 1] == 10 && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn read_request(fd: std.os.Fd) -> Option<Req> needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_end: u64 = 0
+    let have_head: bool = false
+    while !have_head {
+        let n: u64 = try { std.sys.Net.recv(fd, mut buf)? } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if n == 0 { return .None }
+        if buf.len() > 65536 { return .None }
+        match find_header_end(buf.view_of()) {
+            .Some(pos) => {
+                head_end = pos
+                have_head = true
+            },
+            .None => {},
+        }
+    }
+    let head_text: str = std.text.from_utf8_lossy(buf.view_of()[0..head_end])
+    let lines: Vec<str> = head_text.lines()
+    if lines.len() == 0 { return .None }
+    let first: Vec<str> = lines[0].trim().split(" ")
+    if first.len() < 3 { return .None }
+    let method: str = first[0].clone()
+    let target: str = first[1].clone()
+    let path: str = target.clone()
+    let query: str = ""
+    let qpos: Option<u64> = try { .Some(target.find("?")?) } catch {
+        std.NotFound { .. } => .None,
+    }
+    if qpos is .Some(qp) {
+        path = target[0..qp].clone()
+        query = target[qp + 1..target.len()].clone()
+    }
+    let range: Option<str> = .None
+    let if_range: Option<str> = .None
+    let content_length: u64 = 0
+    let hi: u64 = 1
+    while hi < lines.len() {
+        let line: str = lines[hi].trim()
+        if line.len() > 0 {
+            let colon: Option<u64> = try { .Some(line.find(":")?) } catch {
+                std.NotFound { .. } => .None,
+            }
+            if colon is .Some(ci) {
+                let name: str = ascii_lower(line[0..ci].trim())
+                let value: str = line[ci + 1..line.len()].trim()
+                if name == "range" {
+                    range = .Some(value.clone())
+                } else if name == "if-range" {
+                    if_range = .Some(value.clone())
+                } else if name == "content-length" {
+                    content_length = parse_u64_or(value, 0)
+                }
+            }
+        }
+        hi += 1
+    }
+    let body_start: u64 = head_end + 4
+    if content_length > 1000000 { return .None }
+    if content_length > 0 {
+        while buf.len() < body_start + content_length {
+            let n: u64 = try { std.sys.Net.recv(fd, mut buf)? } catch {
+                std.sys.IoError { .. } => break,
+            }
+            if n == 0 { break }
+        }
+    }
+    let body: str = ""
+    if content_length > 0 && buf.len() >= body_start {
+        let avail: u64 = buf.len() - body_start
+        let take: u64 = std.num.min(avail, content_length)
+        body = std.text.from_utf8_lossy(buf.view_of()[body_start..body_start + take])
+    }
+    .Some(Req { method, path, query, range, if_range, content_length, body })
+}
+
+fn status_text(code: u16) -> str {
+    if code == 200 { "OK" }
+    else if code == 201 { "Created" }
+    else if code == 204 { "No Content" }
+    else if code == 206 { "Partial Content" }
+    else if code == 400 { "Bad Request" }
+    else if code == 403 { "Forbidden" }
+    else if code == 404 { "Not Found" }
+    else if code == 405 { "Method Not Allowed" }
+    else if code == 416 { "Range Not Satisfiable" }
+    else if code == 431 { "Request Header Fields Too Large" }
+    else if code == 500 { "Internal Server Error" }
+    else { "OK" }
+}
+
+fn send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn send_response(fd: std.os.Fd, code: u16, content_type: str, extra: str, body: [u8], head_only: bool) -> bool needs { std.sys.Net } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(code.to_u64())
+    out.push_str(" ")
+    out.push_str(status_text(code))
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n")
+    out.push_str(extra)
+    out.push_str("\r\n")
+    if !head_only && body.len() > 0 {
+        out.push_bytes(body)
+    }
+    send_all(fd, out.view_of())
+}
+
+fn send_json(fd: std.os.Fd, code: u16, body: str, head_only: bool) -> bool needs { std.sys.Net } {
+    send_response(fd, code, "application/json; charset=utf-8", "", body, head_only)
+}
+
+fn error_json(code: str, message: str) -> str {
+    let w = jw_new()
+    w.begin_obj()
+    w.key("error")
+    w.begin_obj()
+    w.key("code")
+    w.str_val(code)
+    w.key("message")
+    w.str_val(message)
+    w.end_obj()
+    w.end_obj()
+    w.finish()
+}
+
+fn static_mime(path: str) -> str {
+    let ext: str = path_ext_lower(path)
+    if ext == ".html" { return "text/html; charset=utf-8" }
+    if ext == ".js" || ext == ".mjs" { return "text/javascript; charset=utf-8" }
+    if ext == ".css" { return "text/css; charset=utf-8" }
+    if ext == ".svg" { return "image/svg+xml" }
+    if ext == ".png" { return "image/png" }
+    if ext == ".ico" { return "image/x-icon" }
+    if ext == ".json" { return "application/json" }
+    "application/octet-stream"
+}
+
+fn serve_static(fd: std.os.Fd, abs: str, head_only: bool) needs { std.sys.Net, std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(abs)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = send_json(fd, 404, error_json("ENOENT", "File not found"), head_only)
+            return
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        let _ = send_json(fd, 404, error_json("ENOENT", "File not found"), head_only)
+        return
+    }
+    let data: Vec<u8> = try { std.sys.Fs.read(abs)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = send_json(fd, 500, error_json("EIO", "Read failed"), head_only)
+            return
+        },
+    }
+    let _ = send_response(fd, 200, static_mime(abs), "", data, head_only)
+}
+
+fn roots_json(state: Shared<Mutex<ServerState>>) -> str {
+    let w = jw_new()
+    w.begin_obj()
+    w.key("roots")
+    w.begin_arr()
+    let _ = state.with_mutex { mut st =>
+        for i in 0..st.roots.len() {
+            w.begin_obj()
+            w.key("id")
+            w.str_val(st.roots[i].id.clone())
+            w.key("name")
+            w.str_val(st.roots[i].name.clone())
+            w.key("path")
+            w.str_val(st.roots[i].path.clone())
+            w.end_obj()
+        }
+    }
+    w.end_arr()
+    w.end_obj()
+    w.finish()
+}
+
+fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let req: Option<Req> = read_request(fd)
+    let .Some(r) = req else {
+        let _ = send_json(fd, 400, error_json("BAD_REQUEST", "Malformed request"), false)
+        return
+    }
+    let head_only: bool = r.method == "HEAD"
+    if r.path == "/" {
+        let pub_dir: str = state.with_mutex { st => st.public_dir.clone() }
+        serve_static(fd, path_join(pub_dir, "index.html"), head_only)
+        return
+    }
+    if r.path.starts_with("/public/") {
+        let pub_dir: str = state.with_mutex { st => st.public_dir.clone() }
+        let rel: str = r.path["/public/".len()..r.path.len()]
+        match resolve_within(pub_dir, rel) {
+            .Ok(abs) => serve_static(fd, abs, head_only),
+            .Err(_) => {
+                let _ = send_json(fd, 403, error_json("EACCES", "Path escapes root"), head_only)
+            },
+        }
+        return
+    }
+    if r.path == "/api/roots" && r.method == "GET" {
+        let _ = send_json(fd, 200, roots_json(state), head_only)
+        return
+    }
+    let _ = send_json(fd, 404, error_json("NOT_FOUND", "No such route"), head_only)
+}
+
+pub fn handle_conn(move arg: ConnArg) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let ConnArg { fd, state } = move arg
+    handle_request(fd, state)
+    std.sys.Net.close_quiet(move fd)
+    Shared.release_mutex(move state)
+}

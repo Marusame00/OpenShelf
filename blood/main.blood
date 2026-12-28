@@ -1,7 +1,102 @@
 namespace openshelf
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("openshelf\n")?
+fn read_env() -> EnvVars needs { std.sys.Env } {
+    let home: Option<str> = match std.sys.Env.var("HOME") {
+        .Some(h) => .Some(h),
+        .None => std.sys.Env.var("USERPROFILE"),
+    }
+    EnvVars {
+        host: std.sys.Env.var("OSHELF_HOST"),
+        port: std.sys.Env.var("OSHELF_PORT"),
+        config: std.sys.Env.var("OSHELF_CONFIG"),
+        cache_ttl: std.sys.Env.var("OSHELF_CACHE_TTL"),
+        store: std.sys.Env.var("OSHELF_STORE"),
+        data: std.sys.Env.var("OSHELF_DATA"),
+        thumbs: std.sys.Env.var("OSHELF_THUMBS"),
+        upnp: std.sys.Env.var("OSHELF_UPNP"),
+        localappdata: std.sys.Env.var("LOCALAPPDATA"),
+        xdg_cache_home: std.sys.Env.var("XDG_CACHE_HOME"),
+        home,
+    }
+}
+
+fn dir_exists(p: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(p)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is std.sys.FileKind.Dir
+}
+
+fn resolve_public_dir(cwd: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let c1: str = path_join(cwd, "public")
+    if dir_exists(c1) { return c1 }
+    let c2: str = path_join(cwd, "blood/public")
+    if dir_exists(c2) { return c2 }
+    let exe: str = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return c1,
+    }
+    let exe_dir: str = path_parent(exe) ?? cwd.clone()
+    let up1: str = path_parent(exe_dir) ?? exe_dir.clone()
+    let up2: str = path_parent(up1) ?? up1.clone()
+    let c3: str = path_join(up2, "public")
+    if dir_exists(c3) { return c3 }
+    let c4: str = path_join(up1, "public")
+    if dir_exists(c4) { return c4 }
+    let c5: str = path_join(exe_dir, "public")
+    if dir_exists(c5) { return c5 }
+    c1
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Threads } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let argv: Vec<str> = std.os.args()
+        let cwd: str = std.sys.Fs.resolve(".")?
+        let cfg_text: Option<str> = match config_path_from(argv, move read_env()) {
+            .Some(p) => .Some(std.sys.Fs.read_text(p)?),
+            .None => .None,
+        }
+        let cfg: Config = parse_config(argv, move read_env(), cwd, cfg_text)?
+        if cfg.help {
+            std.sys.Stdio.write_out(help_text())?
+            return
+        }
+        let public_dir: str = resolve_public_dir(cwd)
+        let addr: std.sys.SocketAddr = std.sys.SocketAddr.parse("${cfg.host}:${cfg.port}")?
+        let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })?
+        let _ = std.sys.Stdio.write_out("OpenShelf (Blood) listening on http://${cfg.host}:${cfg.port}\n") ?? ()
+        let state: Shared<Mutex<ServerState>> = Shared.new_mutex(ServerState {
+            roots: cfg.roots,
+            public_dir,
+            cache_ttl_ms: cfg.cache_ttl_ms,
+        })
+        let handles: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+        while true {
+            let conn: std.os.Fd = try { std.sys.Net.accept(listener)? } catch {
+                std.sys.IoError { .. } => continue,
+            }
+            let arg: ConnArg = ConnArg { fd: conn, state: state.share() }
+            match std.sys.Thread.spawn(move arg, { move a => handle_conn(move a) }) {
+                .Ok(h) => handles.push_linear(move h),
+                .Err(err) => {
+                    let ConnArg { fd: bad_fd, state: bad_state } = move err.arg
+                    std.sys.Net.close_quiet(move bad_fd)
+                    Shared.release_mutex(move bad_state)
+                },
+            }
+            let reaping: bool = true
+            while reaping && handles.len() > 0 {
+                let last: u64 = handles.len() - 1
+                let fin: bool = std.sys.Thread.is_finished(handles[last])
+                if !fin { reaping = false } else {
+                    let h: std.sys.Thread<()> = handles.pop_linear() ?? continue
+                    std.sys.Thread.join(move h)
+                }
+            }
+        }
+        Vec.drain_with<std.sys.Thread<()>>(move handles, { move h => { std.sys.Thread.join(move h) } })
+        std.sys.Net.close_quiet(move listener)
+        Shared.release_mutex(move state)
+    }
 }
 
 test "package loads" {
