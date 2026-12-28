@@ -21,6 +21,7 @@ This project was built with the help of an AI coding agent (Abacus.AI), working 
 ## Requirements
 
 - **Windows:** nothing — the installer and portable zip bundle `node.exe`.
+  OpenShelf Blood needs nothing either: it is a native exe, no Node at all.
 - **From source / Linux:** Node.js **>= 18** (tested on 20.x).
 - Zero runtime dependencies.
 
@@ -262,6 +263,7 @@ start.bat / stop.bat Windows launcher: start with browser, force-stop
 public/              index.html, app.js, style.css (no build step)
 docs/screenshot.png  Web UI screenshot used in this README
 build/               Windows packaging: icon, C# tray launcher, Inno Setup script
+blood/               OpenShelf Blood: native Blood port (main.blood, src/*.blood, public/)
 ```
 
 ## DLNA / UPnP
@@ -281,6 +283,18 @@ Implemented: OpenShelf announces itself as a UPnP MediaServer and answers Conten
 node --check server.js src/*.js        # syntax check
 node server.js --root <media> --port 8090   # run
 ```
+
+OpenShelf Blood (Windows build only; Linux has not been run):
+
+```sh
+cd blood && blood build            # -> blood/openshelf.exe (Blood 0.0.24 toolchain)
+blood test --engine vm             # pure tests (disk tests need native)
+```
+
+`blood build` needs Clang 16+, `lld-link`, MSVC C++ libraries and the Windows
+SDK; if the linker reports `could not open 'msvcrt.lib'`, set `LIB` to the VS
+Build Tools and Windows SDK `lib` folders. Packaging (tray launcher, portable
+zip, installer) is described in `AGENTS.md`.
 
 ## Roadmap (not v1)
 
