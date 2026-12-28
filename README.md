@@ -297,7 +297,7 @@ node server.js --root <media> --port 8090   # run
 OpenShelf Blood (Windows build only; Linux has not been run):
 
 ```sh
-cd blood && blood build            # -> blood/openshelf.exe (Blood 0.0.24 toolchain)
+cd blood && blood build            # -> blood/openshelf.exe (Blood 0.0.25 toolchain)
 blood test --engine vm             # pure tests (disk tests need native)
 ```
 
