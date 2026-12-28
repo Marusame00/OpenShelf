@@ -242,6 +242,23 @@ pub fn apply_manual_order(entries: Vec<Entry>, order: [str]) -> Vec<Entry> {
     named
 }
 
+/// Stable sort of entries by a sort key and direction.
+pub fn sort_entries(entries: Vec<Entry>, key: str, dir: str, added_ms: Map<str, i64>) -> Vec<Entry> {
+    let v: Vec<Entry> = entries.clone()
+    let i: u64 = 1
+    while i < v.len() {
+        let cur: Entry = v[i].clone()
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && compare_entries(v[j.to_u64()], cur, key, dir, added_ms) > 0 {
+            v[(j + 1).to_u64()] = v[j.to_u64()].clone()
+            j -= 1
+        }
+        v[(j + 1).to_u64()] = cur
+        i += 1
+    }
+    v
+}
+
 fn strip_leading_slashes(s: str) -> str {
     let bytes: [u8] = s
     let i: u64 = 0
@@ -329,6 +346,16 @@ pub fn Library.new(ttl_ms: u64) -> Library {
 }
 
 pub fn Library.close(move lib: Library) {
+    let Library { ttl_ms, cache } = move lib
+    let _ = ttl_ms
+    Shared.release_mutex(move cache)
+}
+
+pub fn Library.share_handle(lib: Library) -> Library {
+    Library { ttl_ms: lib.ttl_ms, cache: lib.cache.share() }
+}
+
+pub fn Library.release_handle(move lib: Library) {
     let Library { ttl_ms, cache } = move lib
     let _ = ttl_ms
     Shared.release_mutex(move cache)

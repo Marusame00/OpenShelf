@@ -64,23 +64,27 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
         let addr: std.sys.SocketAddr = std.sys.SocketAddr.parse("${cfg.host}:${cfg.port}")?
         let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })?
         let _ = std.sys.Stdio.write_out("OpenShelf (Blood) listening on http://${cfg.host}:${cfg.port}\n") ?? ()
+        let store: SortStore = load(cfg.store_file.clone())
         let state: Shared<Mutex<ServerState>> = Shared.new_mutex(ServerState {
             roots: cfg.roots,
             public_dir,
             cache_ttl_ms: cfg.cache_ttl_ms,
+            store,
         })
+        let lib: Library = Library.new(cfg.cache_ttl_ms)
         let handles: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
         while true {
             let conn: std.os.Fd = try { std.sys.Net.accept(listener)? } catch {
                 std.sys.IoError { .. } => continue,
             }
-            let arg: ConnArg = ConnArg { fd: conn, state: state.share() }
+            let arg: ConnArg = ConnArg { fd: conn, state: state.share(), lib: lib.share_handle() }
             match std.sys.Thread.spawn(move arg, { move a => handle_conn(move a) }) {
                 .Ok(h) => handles.push_linear(move h),
                 .Err(err) => {
-                    let ConnArg { fd: bad_fd, state: bad_state } = move err.arg
+                    let ConnArg { fd: bad_fd, state: bad_state, lib: bad_lib } = move err.arg
                     std.sys.Net.close_quiet(move bad_fd)
                     Shared.release_mutex(move bad_state)
+                    Library.release_handle(move bad_lib)
                 },
             }
             let reaping: bool = true
@@ -95,6 +99,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
         }
         Vec.drain_with<std.sys.Thread<()>>(move handles, { move h => { std.sys.Thread.join(move h) } })
         std.sys.Net.close_quiet(move listener)
+        Library.release_handle(move lib)
         Shared.release_mutex(move state)
     }
 }

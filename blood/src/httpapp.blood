@@ -4,11 +4,13 @@ pub struct ServerState {
     pub roots: Vec<Root>,
     pub public_dir: str,
     pub cache_ttl_ms: u64,
+    pub store: SortStore,
 }
 
 pub struct ConnArg {
     pub fd: std.os.Fd,
     pub state: Shared<Mutex<ServerState>>,
+    pub lib: Library,
 }
 
 struct Req {
@@ -216,7 +218,7 @@ fn roots_json(state: Shared<Mutex<ServerState>>) -> str {
             w.key("name")
             w.str_val(st.roots[i].name.clone())
             w.key("path")
-            w.str_val(st.roots[i].path.clone())
+            w.str_val(from_slash(st.roots[i].path.clone()))
             w.end_obj()
         }
     }
@@ -264,6 +266,79 @@ fn dlna_features(name: str) -> str {
     }
 }
 
+fn digits_gt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let ai: u64 = 0
+    while ai < ab.len() && ab[ai] == '0' { ai += 1 }
+    let bi: u64 = 0
+    while bi < bb.len() && bb[bi] == '0' { bi += 1 }
+    let al: u64 = ab.len() - ai
+    let bl: u64 = bb.len() - bi
+    if al != bl { return al > bl }
+    for k in 0..al {
+        if ab[ai + k] != bb[bi + k] { return ab[ai + k] > bb[bi + k] }
+    }
+    false
+}
+
+fn all_digits(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.len() == 0 { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] < '0' || bytes[i] > '9' { return false }
+    }
+    true
+}
+
+fn range_inverted(header: str) -> bool {
+    let s: str = header.trim()
+    if s.len() < 7 || !eq_ci(s[0..6], "bytes=") { return false }
+    let spec: str = s[6..]
+    let bytes: [u8] = spec
+    let dash: i64 = -1
+    for i in 0..bytes.len() {
+        if bytes[i] == ',' { return false }
+        if bytes[i] == '-' { dash = i.to_i64() }
+    }
+    if dash <= 0 { return false }
+    let left: str = spec[0..dash.to_u64()]
+    let right: str = spec[(dash + 1).to_u64()..]
+    if !all_digits(left) || !all_digits(right) { return false }
+    digits_gt(left, right)
+}
+
+fn range_416_json(size: u64, ctype: str, mtime: str, mode: str, abs: str) -> str {
+    let w = jw_new()
+    w.begin_obj()
+    w.key("error")
+    w.begin_obj()
+    w.key("code")
+    w.str_val("RANGE_NOT_SATISFIABLE")
+    w.key("message")
+    w.str_val("Requested range not satisfiable")
+    w.end_obj()
+    w.key("headers")
+    w.begin_obj()
+    w.key("Content-Range")
+    w.str_val("bytes */${size}")
+    w.key("Accept-Ranges")
+    w.str_val("bytes")
+    w.key("Content-Type")
+    w.str_val(ctype.clone())
+    w.key("Last-Modified")
+    w.str_val(mtime.clone())
+    w.key("Cache-Control")
+    w.str_val("no-transform")
+    w.key("transferMode.dlna.org")
+    w.str_val(mode.clone())
+    w.key("contentFeatures.dlna.org")
+    w.str_val(dlna_features(abs.clone()))
+    w.end_obj()
+    w.end_obj()
+    w.finish()
+}
+
 fn serve_stream(fd: std.os.Fd, abs: str, r: Req) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let head_only: bool = r.method == "HEAD"
     let st: std.sys.Stat = try { std.sys.Fs.stat(abs)? } catch {
@@ -299,10 +374,16 @@ fn serve_stream(fd: std.os.Fd, abs: str, r: Req) needs { std.sys.Net, std.sys.Fs
         if if_range_ok {
             match http.parse_byte_range(rh, size) {
                 .None => {},
-                .Ignore => {},
+                .Ignore => {
+                    if range_inverted(rh.clone()) {
+                        let body416: str = range_416_json(size, ctype.clone(), mtime.clone(), mode.clone(), abs.clone())
+                        let _ = send_json(fd, 416, body416, head_only)
+                        return
+                    }
+                },
                 .Unsatisfiable => {
-                    let cr: str = "Content-Range: bytes */${size}\r\n"
-                    let _ = send_response(fd, 416, "application/json; charset=utf-8", cr, error_json("RANGE_NOT_SATISFIABLE", "Requested range not satisfiable"), head_only)
+                    let body416: str = range_416_json(size, ctype.clone(), mtime.clone(), mode.clone(), abs.clone())
+                    let _ = send_json(fd, 416, body416, head_only)
                     return
                 },
                 .Satisfied(br) => {
@@ -347,7 +428,430 @@ fn serve_stream(fd: std.os.Fd, abs: str, r: Req) needs { std.sys.Net, std.sys.Fs
     }
 }
 
-fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn is_sort_key(k: str) -> bool {
+    k == "name" || k == "mtime" || k == "added" || k == "size" || k == "type" || k == "duration"
+}
+
+fn is_sort_key_or_manual(k: str) -> bool {
+    is_sort_key(k) || k == "manual"
+}
+
+fn write_pref_json(mut w: JsonWriter, p: SortPref) {
+    w.begin_obj()
+    if p.key is .Some(k) {
+        w.key("key")
+        w.str_val(k.clone())
+    }
+    if p.dir is .Some(d) {
+        w.key("dir")
+        w.str_val(d.clone())
+    }
+    if p.manual_order is .Some(order) {
+        w.key("manualOrder")
+        w.begin_arr()
+        for i in 0..order.len() {
+            w.str_val(order[i].clone())
+        }
+        w.end_arr()
+    }
+    if p.has_added || p.added.len() > 0 {
+        w.key("added")
+        w.begin_obj()
+        p.added.for_each { k, v =>
+            w.key(k.clone())
+            w.i64_val(v)
+        }
+        w.end_obj()
+    }
+    if p.children_hash is .Some(h) {
+        w.key("childrenHash")
+        w.str_val(h.clone())
+    }
+    for i in 0..p.extra.len() {
+        w.key(p.extra[i].0.clone())
+        w.raw_val(p.extra[i].1.clone())
+    }
+    w.end_obj()
+}
+
+fn write_entry_json(mut w: JsonWriter, e: Entry) {
+    w.begin_obj()
+    w.key("name")
+    w.str_val(e.name.clone())
+    w.key("isDir")
+    w.bool_val(e.is_dir)
+    w.key("kind")
+    w.str_val(kind_name(e.kind))
+    w.key("size")
+    if e.size is .Some(v) { w.u64_val(v) } else { w.null_val() }
+    w.key("mtimeMs")
+    if e.mtime_ms is .Some(v) { w.i64_val(v) } else { w.null_val() }
+    w.key("link")
+    if e.link is .Some(v) { w.bool_val(v) } else { w.null_val() }
+    w.key("readable")
+    w.bool_val(e.readable)
+    w.key("duration")
+    if e.duration is .Some(v) { w.f64_val(v) } else { w.null_val() }
+    if e.error is .Some(err) {
+        w.key("error")
+        w.str_val(err.clone())
+    }
+    w.end_obj()
+}
+
+fn origin_info(root_path: str, eff: Effective) -> (str, str) {
+    if eff.origin.len() == 0 { return ("global", "") }
+    let abs: str = from_slash(eff.origin.clone())
+    let base: str = if is_windows_host() { ascii_lower(root_path.clone()) } else { root_path.clone() }
+    let target: str = if is_windows_host() { ascii_lower(abs.clone()) } else { abs.clone() }
+    let rel_raw: str = to_slash(path_relative(base, target))
+    let rel: str = if rel_raw == "." { "" } else { rel_raw }
+    let out_path: str = if rel.starts_with("..") { eff.origin.clone() } else { rel }
+    let level: str = if eff.folder { "folder" } else { "parent" }
+    (level, out_path)
+}
+
+fn io_code_of(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "ENOENT",
+        std.sys.IoKind.Denied => "EACCES",
+        std.sys.IoKind.NotPermitted => "EPERM",
+        std.sys.IoKind.NotDir => "ENOTDIR",
+        std.sys.IoKind.IsDir => "EISDIR",
+        _ => "EIO",
+    }
+}
+
+fn serve_browse(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library, r: Req) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let head_only: bool = r.method == "HEAD"
+    let root_id: str = qparam(r.query, "root")
+    let root: Option<Root> = find_root(state, root_id)
+    if root is .None {
+        let _ = send_json(fd, 400, error_json("UNKNOWN_ROOT", "Unknown root"), head_only)
+        return
+    }
+    let root_obj: Root = match root {
+        .Some(rt) => rt,
+        .None => Root { id: "", path: "", name: "" },
+    }
+    let rel_in: str = qparam(r.query, "path")
+    let dir: str = match resolve_within(root_obj.path.clone(), rel_in) {
+        .Ok(a) => a,
+        .Err(_) => {
+            let _ = send_json(fd, 403, error_json("EACCES", "Path escapes root"), head_only)
+            return
+        },
+    }
+    let entries: Vec<Entry> = try { lib.list(dir.clone())? } catch {
+        std.sys.IoError { kind, .. } => {
+            let code: str = io_code_of(kind)
+            let status: u16 = if code == "ENOENT" || code == "ENOTDIR" { 404 } else if code == "EACCES" || code == "EPERM" { 403 } else { 500 }
+            let _ = send_json(fd, status, error_json(code, "Cannot list folder"), head_only)
+            return
+        },
+    }
+    let names: Vec<str> = Vec.new()
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    let body: str = state.with_mutex { mut st =>
+        let eff: Effective = st.store.effective(root_obj.path.clone(), dir.clone(), .Some(names))
+        let _ = try { st.store.record_added(root_obj.path.clone(), dir.clone(), names.view_of())?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let key: str = eff.pref.key ?? "name"
+        let sdir: str = eff.pref.dir ?? "asc"
+        let work: Vec<Entry> = entries.clone()
+        if key == "duration" {
+            for i in 0..work.len() {
+                let e: Entry = work[i].clone()
+                if !e.is_dir && (e.kind is Kind.Video || e.kind is Kind.Audio) && e.readable && e.duration is .None {
+                    let d: Option<f64> = probe_duration(e.path.clone())
+                    if d is .Some(dv) { work[i].duration = .Some(dv) }
+                }
+            }
+        }
+        let sorted: Vec<Entry> = if key == "manual" && eff.folder && eff.pref.manual_order is .Some(order) {
+            apply_manual_order(work.clone(), order.view_of())
+        } else if key == "manual" {
+            let none_added: Map<str, i64> = Map.new()
+            sort_entries(work.clone(), "name", sdir.clone(), none_added)
+        } else {
+            let added: Map<str, i64> = eff.pref.added.clone()
+            sort_entries(work.clone(), key.clone(), sdir.clone(), added)
+        }
+        let rel_raw: str = to_slash(path_relative(root_obj.path.clone(), dir.clone()))
+        let rel_clean: str = if rel_raw == "." { "" } else { rel_raw }
+        let name: str = if rel_clean.len() == 0 { root_obj.name.clone() } else { path_file_name_or(dir.clone(), root_obj.name.clone()) }
+        let parent: Option<str> = if rel_clean.len() == 0 {
+            .None
+        } else {
+            let up: str = path_parent(dir.clone()) ?? root_obj.path.clone()
+            let pr: str = to_slash(path_relative(root_obj.path.clone(), up))
+            if pr == "." || pr.len() == 0 { .Some("") } else { .Some(pr) }
+        }
+        let oi: (str, str) = origin_info(root_obj.path.clone(), eff)
+        let w = jw_new()
+        w.begin_obj()
+        w.key("root")
+        w.str_val(root_obj.id.clone())
+        w.key("path")
+        w.str_val(from_slash(rel_clean))
+        w.key("name")
+        w.str_val(name)
+        w.key("parent")
+        if parent is .Some(p) { w.str_val(from_slash(p)) } else { w.null_val() }
+        w.key("sort")
+        w.begin_obj()
+        w.key("key")
+        w.str_val(key)
+        w.key("dir")
+        w.str_val(sdir)
+        w.end_obj()
+        w.key("sortOrigin")
+        w.begin_obj()
+        w.key("level")
+        w.str_val(oi.0)
+        w.key("path")
+        w.str_val(oi.1)
+        w.end_obj()
+        w.key("count")
+        w.u64_val(sorted.len())
+        w.key("entries")
+        w.begin_arr()
+        for i in 0..sorted.len() {
+            write_entry_json(mut w, sorted[i].clone())
+        }
+        w.end_arr()
+        w.end_obj()
+        w.finish()
+    }
+    let _ = send_json(fd, 200, body, head_only)
+}
+
+fn parse_sort_patch(body: str) -> Result<SortPatch, str> {
+    if body.trim().len() == 0 { return .Ok(SortPatch {}) }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let patch: SortPatch = SortPatch {}
+    let ok: bool = try {
+        if !(c.kind()? is .Object) { return .Err("BAD_JSON") }
+        let it = c
+        let more: bool = true
+        while more {
+            match it.next_field()? {
+                .Some(f) => {
+                    let k: str = f.key_str()?
+                    if k == "key" {
+                        if f.value.kind()? is .Str {
+                            let v: str = f.value.as_str()?
+                            patch.key = .Some(.Some(v))
+                        } else if f.value.kind()? is .Null {
+                            patch.key = .Some(.None)
+                        }
+                    } else if k == "dir" {
+                        if f.value.kind()? is .Str {
+                            patch.dir = .Some(f.value.as_str()?)
+                        }
+                    } else if k == "manualOrder" {
+                        if f.value.kind()? is .Array {
+                            let arr: Vec<str> = Vec.new()
+                            let ai = f.value
+                            let amore: bool = true
+                            while amore {
+                                match ai.next_elem()? {
+                                    .Some(el) => if el.kind()? is .Str { arr.push(el.as_str()?) },
+                                    .None => { amore = false },
+                                }
+                            }
+                            patch.manual_order = .Some(arr)
+                        }
+                    }
+                },
+                .None => { more = false },
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok { return .Err("BAD_JSON") }
+    .Ok(patch)
+}
+
+fn serve_sort(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, r: Req) needs { std.sys.Net, std.sys.Fs } {
+    let head_only: bool = r.method == "HEAD"
+    let root_id: str = qparam(r.query, "root")
+    let root: Option<Root> = find_root(state, root_id)
+    if root is .None {
+        let _ = send_json(fd, 400, error_json("UNKNOWN_ROOT", "Unknown root"), head_only)
+        return
+    }
+    let root_obj: Root = match root {
+        .Some(rt) => rt,
+        .None => Root { id: "", path: "", name: "" },
+    }
+    let rel_in: str = qparam(r.query, "path")
+    let abs: str = match resolve_within(root_obj.path.clone(), rel_in) {
+        .Ok(a) => a,
+        .Err(_) => {
+            let _ = send_json(fd, 403, error_json("EACCES", "Path escapes root"), head_only)
+            return
+        },
+    }
+    if r.method == "GET" {
+        let body: str = state.with_mutex { mut st =>
+            let w = jw_new()
+            w.begin_obj()
+            w.key("default")
+            w.begin_obj()
+            w.key("key")
+            w.str_val(st.store.default_key.clone())
+            w.key("dir")
+            w.str_val(st.store.default_dir.clone())
+            w.end_obj()
+            w.key("own")
+            let own: Option<SortPref> = st.store.get(root_obj.path.clone(), abs.clone())
+            if own is .Some(p) { write_pref_json(mut w, p) } else { w.null_val() }
+            w.key("effective")
+            w.begin_obj()
+            let eff: Effective = st.store.effective(root_obj.path.clone(), abs.clone(), .None)
+            w.key("pref")
+            write_pref_json(mut w, eff.pref)
+            w.key("origin")
+            w.str_val(eff.origin.clone())
+            w.key("folder")
+            w.bool_val(eff.folder)
+            w.end_obj()
+            w.end_obj()
+            w.finish()
+        }
+        let _ = send_json(fd, 200, body, head_only)
+        return
+    }
+    if r.method == "PUT" {
+        let parsed: Result<SortPatch, str> = parse_sort_patch(r.body.clone())
+        match parsed {
+            .Err(_) => {
+                let _ = send_json(fd, 400, error_json("BAD_JSON", "Invalid JSON"), head_only)
+                return
+            },
+            .Ok(patch) => {
+                if patch.key is .Some(kv) {
+                    match kv {
+                        .Some(k) => {
+                            if !is_sort_key_or_manual(k) {
+                                let _ = send_json(fd, 400, error_json("BAD_SORT_KEY", "Unknown sort key: ${k}"), head_only)
+                                return
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                if patch.dir is .Some(d) {
+                    if d != "asc" && d != "desc" {
+                        let _ = send_json(fd, 400, error_json("BAD_DIR", "dir must be asc or desc"), head_only)
+                        return
+                    }
+                }
+                let ok: bool = state.with_mutex { mut st =>
+                    try { st.store.set(root_obj.path.clone(), abs.clone(), patch.clone())?; true } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+                if !ok {
+                    let _ = send_json(fd, 500, error_json("EIO", "Cannot save sort preference"), head_only)
+                    return
+                }
+                let body: str = state.with_mutex { st =>
+                    let w = jw_new()
+                    w.begin_obj()
+                    w.key("ok")
+                    w.bool_val(true)
+                    w.key("own")
+                    let own: Option<SortPref> = st.store.get(root_obj.path.clone(), abs.clone())
+                    if own is .Some(p) { write_pref_json(mut w, p) } else { w.null_val() }
+                    w.end_obj()
+                    w.finish()
+                }
+                let _ = send_json(fd, 200, body, head_only)
+                return
+            },
+        }
+    }
+    if r.method == "DELETE" {
+        let ok: bool = state.with_mutex { mut st =>
+            try { st.store.clear(root_obj.path.clone(), abs.clone())?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        if !ok {
+            let _ = send_json(fd, 500, error_json("EIO", "Cannot clear sort preference"), head_only)
+            return
+        }
+        let _ = send_json(fd, 200, "{\"ok\":true}", head_only)
+        return
+    }
+    let _ = send_json(fd, 405, error_json("METHOD", "Use GET, PUT or DELETE"), head_only)
+}
+
+fn serve_default(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, r: Req) needs { std.sys.Net, std.sys.Fs } {
+    let head_only: bool = r.method == "HEAD"
+    if r.method == "GET" {
+        let body: str = state.with_mutex { st =>
+            let w = jw_new()
+            w.begin_obj()
+            w.key("default")
+            w.begin_obj()
+            w.key("key")
+            w.str_val(st.store.default_key.clone())
+            w.key("dir")
+            w.str_val(st.store.default_dir.clone())
+            w.end_obj()
+            w.end_obj()
+            w.finish()
+        }
+        let _ = send_json(fd, 200, body, head_only)
+        return
+    }
+    if r.method == "PUT" {
+        let c: std.json.Cursor = std.json.Cursor.new(r.body)
+        let key: str = try { c.opt_str("key")? ?? "" } catch { std.json.Bad { .. } => "" }
+        let dir: str = try { c.opt_str("dir")? ?? "" } catch { std.json.Bad { .. } => "" }
+        if !is_sort_key(key) || (dir != "asc" && dir != "desc") {
+            let _ = send_json(fd, 400, error_json("BAD_DEFAULT", "Valid { key, dir } required"), head_only)
+            return
+        }
+        let ok: bool = state.with_mutex { mut st =>
+            try { st.store.set_default(key.clone(), dir.clone())?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        if !ok {
+            let _ = send_json(fd, 500, error_json("EIO", "Cannot save default sort"), head_only)
+            return
+        }
+        let body: str = state.with_mutex { st =>
+            let w = jw_new()
+            w.begin_obj()
+            w.key("ok")
+            w.bool_val(true)
+            w.key("default")
+            w.begin_obj()
+            w.key("key")
+            w.str_val(st.store.default_key.clone())
+            w.key("dir")
+            w.str_val(st.store.default_dir.clone())
+            w.end_obj()
+            w.end_obj()
+            w.finish()
+        }
+        let _ = send_json(fd, 200, body, head_only)
+        return
+    }
+    let _ = send_json(fd, 405, error_json("METHOD", "Use GET or PUT"), head_only)
+}
+
+fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let req: Option<Req> = read_request(fd)
     let .Some(r) = req else {
         let _ = send_json(fd, 400, error_json("BAD_REQUEST", "Malformed request"), false)
@@ -372,6 +876,18 @@ fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>) needs { std.
     }
     if r.path == "/api/roots" && r.method == "GET" {
         let _ = send_json(fd, 200, roots_json(state), head_only)
+        return
+    }
+    if r.path == "/api/browse" && (r.method == "GET" || r.method == "HEAD") {
+        serve_browse(fd, state, lib, r)
+        return
+    }
+    if r.path == "/api/sort" {
+        serve_sort(fd, state, r)
+        return
+    }
+    if r.path == "/api/default" {
+        serve_default(fd, state, r)
         return
     }
     if r.path == "/api/stream" && (r.method == "GET" || r.method == "HEAD") {
@@ -406,8 +922,9 @@ fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>) needs { std.
 }
 
 pub fn handle_conn(move arg: ConnArg) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let ConnArg { fd, state } = move arg
-    handle_request(fd, state)
+    let ConnArg { fd, state, lib } = move arg
+    handle_request(fd, state, lib)
     std.sys.Net.close_quiet(move fd)
+    Library.release_handle(move lib)
     Shared.release_mutex(move state)
 }
