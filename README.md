@@ -6,6 +6,12 @@ Barebones by default, with one optional extra: a small on-disk thumbnail cache s
 
 ![OpenShelf web UI: library sidebar with per-folder sorts and the thumbnail cache controls, and a folder listing with type, size and date](docs/screenshot.png)
 
+*OpenShelf — Node.js version (blue theme).*
+
+![OpenShelf Blood web UI: red/black theme with library sidebar, sort controls, thumbnail cache settings and a folder listing with type, size and date](docs/screenshot-blood.png)
+
+*OpenShelf Blood — native version written in Blood (red/black theme).*
+
 ## What it is — and is not
 
 - Serves video, audio, image, and any other file byte-for-byte over HTTP (`206 Partial Content`, seeking works everywhere).
