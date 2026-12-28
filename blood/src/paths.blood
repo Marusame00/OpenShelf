@@ -117,6 +117,10 @@ pub fn is_windows_host() -> bool {
     std.path.host_flavor() is .Windows
 }
 
+pub fn is_macos_host() -> bool {
+    std.os.target() is .MacOs
+}
+
 /// Root id: absolute path with forward slashes, lowercased on Windows.
 pub fn root_id_for(abs: str) -> str {
     let s: str = to_slash(abs)

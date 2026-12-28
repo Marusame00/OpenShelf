@@ -549,7 +549,7 @@ pub fn stable_udn(hostname: str) -> str {
 }
 
 pub fn server_header() -> str {
-    let plat: str = if is_windows_host() { "win32" } else { "linux" }
+    let plat: str = if is_windows_host() { "win32" } else if is_macos_host() { "darwin" } else { "linux" }
     "${plat}/1.0 UPnP/1.1 OpenShelf/1.2.1"
 }
 
@@ -592,6 +592,11 @@ fn bind_udp_reuse(fd: std.os.Fd, addr: std.sys.SocketAddr) -> bool needs { std.o
         std.os.Errno { .. } => false,
     }
     if !opt_ok { return false }
+    if is_macos_host() {
+        let _ = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?; true } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
     match std.os.target() {
         .Windows => {
             let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
@@ -688,7 +693,12 @@ pub fn setup_upnp(port: u16, hostname: str, peers_raw: str, debug: bool) -> Opti
     }
     let _ = try { std.sys.Net.set_broadcast(fd, true)?; true } catch { std.sys.IoError { .. } => false }
     let lan_addr: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(lan.clone()) ?? std.sys.Ipv4Addr.LOCALHOST
-    let bound: bool = bind_udp_reuse(fd, std.sys.SocketAddr.v4(lan_addr, SSDP_PORT))
+    let bind_addr: std.sys.SocketAddr = if is_macos_host() {
+        std.sys.SocketAddr.unspecified(SSDP_PORT)
+    } else {
+        std.sys.SocketAddr.v4(lan_addr, SSDP_PORT)
+    }
+    let bound: bool = bind_udp_reuse(fd, bind_addr)
     if bound {
         let group: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(SSDP_ADDR) ?? std.sys.Ipv4Addr.LOCALHOST
         let _ = try { std.sys.Net.join_multicast_v4(fd, group, lan_addr)?; true } catch { std.sys.IoError { .. } => false }

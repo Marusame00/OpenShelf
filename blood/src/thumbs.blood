@@ -403,6 +403,67 @@ fn ps_error_detail(stderr: str) -> str {
     last
 }
 
+/// True when the configured converter is macOS's built-in `sips`.
+pub fn is_sips_tool(tool: str) -> bool {
+    path_file_name_or(tool, tool) == "sips"
+}
+
+/// Reads `pixelWidth`/`pixelHeight` from `sips -g` output.
+pub fn parse_sips_dim(text: str, key: str) -> Option<u64> {
+    let lines: Vec<str> = text.split("\n")
+    let needle: str = std.text.concat(key, ":")
+    for i in 0..lines.len() {
+        let l: str = lines[i].trim()
+        if l.starts_with(needle) {
+            let v: str = l[needle.len()..l.len()].trim()
+            let n: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if n is .Some(x) { return .Some(x) }
+        }
+    }
+    .None
+}
+
+/// `sips` arguments: always re-encode as JPEG; `-Z` only when the source is
+/// larger than `max` (sips upscales smaller images, ImageMagick's `>` does not).
+pub fn sips_argv(src: str, out: str, max: u64, shrink: bool) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("-s")
+    args.push("format")
+    args.push("jpeg")
+    args.push("-s")
+    args.push("formatOptions")
+    args.push("75")
+    if shrink {
+        args.push("-Z")
+        args.push("${max}")
+    }
+    args.push(src.clone())
+    args.push("--out")
+    args.push(out.clone())
+    args
+}
+
+fn sips_needs_shrink(src: str, max: u64) -> bool needs { std.sys.Process } {
+    let probe: std.sys.Command = std.sys.command("sips")
+    std.sys.arg(mut probe, "-g")
+    std.sys.arg(mut probe, "pixelWidth")
+    std.sys.arg(mut probe, "-g")
+    std.sys.arg(mut probe, "pixelHeight")
+    std.sys.arg(mut probe, src.clone())
+    std.sys.timeout(mut probe, 30000000000)
+    let out: std.sys.Output = try { std.sys.Process.run(probe)? } catch {
+        std.sys.Nonzero { .. } => return true,
+        std.sys.IoError { .. } => return true,
+    }
+    let text: str = out.stdout.clone()
+    let w: u64 = parse_sips_dim(text.clone(), "pixelWidth") ?? max
+    let h: u64 = parse_sips_dim(text, "pixelHeight") ?? max
+    w > max || h > max
+}
+
 fn convert(t: Thumbs, src: str, out: str, max: u64) -> Result<(), str> needs { std.sys.Process } {
     let cmd: std.sys.Command = if is_windows_host() {
         let c: std.sys.Command = std.sys.command("powershell.exe")
@@ -410,6 +471,14 @@ fn convert(t: Thumbs, src: str, out: str, max: u64) -> Result<(), str> needs { s
         std.sys.arg(mut c, "-NonInteractive")
         std.sys.arg(mut c, "-EncodedCommand")
         std.sys.arg(mut c, ps_encoded_command(src, out, max))
+        c
+    } else if is_macos_host() && is_sips_tool(t.magick.clone()) {
+        let shrink: bool = sips_needs_shrink(src.clone(), max)
+        let args: Vec<str> = sips_argv(src.clone(), out.clone(), max, shrink)
+        let c: std.sys.Command = std.sys.command("sips")
+        for i in 0..args.len() {
+            std.sys.arg(mut c, args[i].clone())
+        }
         c
     } else {
         let c: std.sys.Command = std.sys.command(t.magick.clone())
@@ -581,6 +650,30 @@ test "powershell script inlines quoted paths and encodes as utf16le base64" {
     assert bytes.len() > 100
     assert bytes[0] == '$'
     assert bytes[1] == 0
+}
+
+test "sips args shrink only when needed and parse dimensions" {
+    assert is_sips_tool("sips")
+    assert is_sips_tool("/usr/bin/sips")
+    assert !is_sips_tool("convert")
+    let big: Vec<str> = sips_argv("/m/a b.jpg", "/t/x.jpg", 160, true)
+    assert big.len() == 11
+    assert big[0] == "-s"
+    assert big[2] == "jpeg"
+    assert big[5] == "75"
+    assert big[6] == "-Z"
+    assert big[7] == "160"
+    assert big[8] == "/m/a b.jpg"
+    assert big[9] == "--out"
+    assert big[10] == "/t/x.jpg"
+    let small: Vec<str> = sips_argv("/m/a.jpg", "/t/y.jpg", 640, false)
+    assert small.len() == 9
+    assert !small.contains("-Z")
+    let info: str = "/m/a.jpg\n  pixelWidth: 800\n  pixelHeight: 600\n"
+    assert parse_sips_dim(info.clone(), "pixelWidth") == .Some(800)
+    assert parse_sips_dim(info, "pixelHeight") == .Some(600)
+    assert parse_sips_dim("  pixelWidth: nope\n", "pixelWidth") is .None
+    assert parse_sips_dim("", "pixelHeight") is .None
 }
 
 test "stderr detail picks the last non-clixml line and truncates to 200 bytes" {

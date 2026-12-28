@@ -78,10 +78,13 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
                 .None => {},
             }
         }
-        let magick: str = std.sys.Env.var("OSHELF_MAGICK") ?? "convert"
+        let magick: str = match std.sys.Env.var("OSHELF_MAGICK") {
+            .Some(v) => v,
+            .None => if is_macos_host() { "sips" } else { "convert" },
+        }
         let thumbs: Thumbs = Thumbs.new(cfg.thumbs_dir.clone(), store.thumbs_enabled, store.thumbs_max_mb, magick)
         let (upnp_ctx, upnp_thread): (Option<UpnpCtx>, Option<std.sys.Thread<()>>) = if cfg.upnp {
-            let hostname: str = std.sys.Env.var("COMPUTERNAME") ?? std.sys.Env.var("HOSTNAME") ?? ""
+            let hostname: str = std.sys.Env.var("COMPUTERNAME") ?? std.sys.Env.var("HOSTNAME") ?? std.sys.Env.var("HOST") ?? ""
             let peers_raw: str = std.sys.Env.var("OSHELF_PEERS") ?? ""
             let debug: bool = std.sys.Env.var("OSHELF_DEBUG_SSDP") is .Some(_)
             match setup_upnp(cfg.port, hostname, peers_raw, debug) {

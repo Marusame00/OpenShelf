@@ -127,6 +127,8 @@ pub fn default_data_dir(env: EnvVars) -> str {
     if is_windows_host() {
         let base: str = env_non_empty(env.localappdata.clone()) ?? path_join(path_join(home, "AppData"), "Local")
         path_join(base, "OpenShelf-Blood")
+    } else if is_macos_host() {
+        path_join(path_join(path_join(home, "Library"), "Application Support"), "OpenShelf-Blood")
     } else {
         path_join(path_join(path_join(home, ".local"), "share"), "OpenShelf-Blood")
     }
@@ -263,6 +265,7 @@ Usage: openshelf [flags]
   --store <file>    Sort-preference store file (default <data-dir>/sortstore.json)
   --data-dir <dir>  Directory for runtime files (default: per-user data dir,
                     %LOCALAPPDATA%/OpenShelf-Blood on Windows,
+                    ~/Library/Application Support/OpenShelf-Blood on macOS,
                     ~/.local/share/OpenShelf-Blood on Linux)
   --thumbs-dir <dir> Thumbnail cache folder (default: per-user cache dir)
   -h, --help        Show this help
@@ -289,6 +292,8 @@ test "config defaults and flag precedence" {
     assert cfg.cache_ttl_ms == 30000
     if is_windows_host() {
         assert cfg.data_dir == "C:/Users/ada/AppData/Local/OpenShelf-Blood"
+    } else if is_macos_host() {
+        assert cfg.data_dir == "C:/Users/ada/Library/Application Support/OpenShelf-Blood"
     } else {
         assert cfg.data_dir == "C:/Users/ada/.local/share/OpenShelf-Blood"
     }
@@ -347,6 +352,8 @@ test "thumbs dir defaults under the OpenShelf-Blood data dir" {
     assert !cfg.thumbs_dir_explicit
     if is_windows_host() {
         assert cfg.thumbs_dir == "C:/Users/ada/AppData/Local/OpenShelf-Blood/thumbs"
+    } else if is_macos_host() {
+        assert cfg.thumbs_dir == "C:/Users/ada/Library/Application Support/OpenShelf-Blood/thumbs"
     } else {
         assert cfg.thumbs_dir == "C:/Users/ada/.local/share/OpenShelf-Blood/thumbs"
     }
