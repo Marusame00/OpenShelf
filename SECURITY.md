@@ -15,12 +15,9 @@ Older releases and unreleased commits are not supported.
 
 ## Reporting a vulnerability
 
-Please do not put security details in a public issue.
+Report security issues privately through GitHub's private vulnerability reporting: https://github.com/Marusame00/OpenShelf/security/advisories/new (Security tab, "Report a vulnerability"). Please do not put security details in a public issue.
 
-1. Open an issue at https://github.com/Marusame00/OpenShelf/issues/new asking for a private way to get in touch. Say only that you have a security report; do not include vulnerability details, file paths, or proof-of-concept code in the issue.
-2. The maintainer will reply in that issue with how to send the details privately.
-
-Include in the private report:
+Include in the report:
 
 - which build and version (Node.js or Blood, release tag or commit),
 - operating system,
@@ -28,7 +25,7 @@ Include in the private report:
 - what you expected and what happened,
 - the impact you think it has.
 
-This is a personal open-source project; there is no bug bounty and no guaranteed response time.
+This is a personal open-source project; there is no bug bounty.
 
 ## Security model
 
