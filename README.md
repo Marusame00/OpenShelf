@@ -123,6 +123,31 @@ notification area. Right-click it for **Open OpenShelf**, **Open app folder**,
 - The builds are unsigned, so Windows SmartScreen may show "Windows protected
   your PC" on first run: **More info → Run anyway**.
 
+### OpenShelf Blood (native build)
+
+The same server ported to Blood ships alongside as **OpenShelf Blood**:
+
+| Build | What it is |
+|---|---|
+| `OpenShelf-Blood-<version>-setup-win-x64.exe` | Per-user installer (no admin): `%LOCALAPPDATA%\Programs\OpenShelf Blood`, Start Menu + desktop shortcut, own uninstall entry. |
+| `OpenShelf-Blood-<version>-portable-win-x64.zip` | Unzip anywhere and run `OpenShelf Blood.exe`. No Node bundled. |
+
+- Runs on port **8095** with its own data folder `%LOCALAPPDATA%\OpenShelf-Blood`
+  (store, thumbnails, logs) and its own tray launcher/mutex, so it can run next
+  to the JavaScript OpenShelf (port 8090) without touching it.
+- If the JavaScript OpenShelf is installed, the installer offers to **replace**
+  it: library folders, sort settings and thumbnail settings are copied into the
+  Blood data folder first (an existing Blood store is backed up), verified, and
+  only then is the JavaScript version uninstalled. Silent installs always
+  install separately.
+- Uninstalling removes the Blood store and thumbnail cache (same policy as the
+  JavaScript uninstaller) and leaves the JavaScript version and your media
+  alone.
+- The server exe links `vcruntime140.dll`; the portable folder and installer
+  ship that DLL next to it so a clean PC without the VC++ runtime works.
+- The builds are unsigned, so Windows SmartScreen may show "Windows protected
+  your PC" on first run: **More info → Run anyway**.
+
 ## Quick start
 
 **Windows:** run `OpenShelf-<version>-setup-win-x64.exe` from the [releases page](https://github.com/Marusame00/OpenShelf/releases/latest) and launch **OpenShelf** from the Start Menu — no console, no Node install. Running from source instead: double-click `start.bat`, which opens the web UI and serves your library; `stop.bat` force-closes it. Add folders with **+ Folder** in the sidebar, or list them in `openshelf.config.json` (copy the example first).

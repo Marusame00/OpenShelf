@@ -45,6 +45,20 @@ extra is a size-capped photo thumbnail cache that can be switched off. Zero npm 
   C# 5 syntax only), `node build/build-win.js` for the portable zip, and
   `ISCC.exe build/openshelf.iss` for the installer. `dist/` and the downloaded
   tooling are git-ignored.
+- Blood packaging (alongside the JS builds, same tools):
+  `csc.exe -target:winexe -win32icon:blood/icon.ico -r:System.Windows.Forms.dll
+  -r:System.Drawing.dll -out:"build/out/OpenShelf Blood.exe" build/launcher-blood.cs`,
+  `node build/build-blood-win.js` (portable folder + zip; renames the server to
+  `openshelf-blood.exe` so the JS uninstaller's `taskkill /IM OpenShelf.exe`
+  can't kill it, and bundles `vcruntime140.dll` app-local from the VS 2019
+  BuildTools redist), then `ISCC.exe build/openshelf-blood.iss`. The Blood
+  installer has its own AppId `{A3D9F1C7-6E2B-4B8A-9F5D-2C7E1A4B6D83}`, mutex
+  `OpenShelf.Blood.Launcher.SingleInstance`, port 8095 and data dir
+  `%LOCALAPPDATA%\OpenShelf-Blood`. Its replace path can be tested against a
+  fake JS install without touching the real one via ISCC `/D` overrides:
+  `AppIdGuid`, `DataDirName`, `JsAppId`, `JsFallbackDir`, `OutputBase`,
+  `TestForceReplace` (forces replace in silent mode), plus `/O<dir>` for output.
+  Never run the replace path against the real JS install in tests.
 
 ## Conventions / gotchas (hard-won — see also the `zero-dep-media-server` skill)
 
