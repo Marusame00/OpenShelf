@@ -1,0 +1,182 @@
+name: Blood macOS
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood-macos.yml'
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: '0.0.25'
+  BLOOD_SHA256: 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566'
+
+jobs:
+  macos-arm64:
+    # Apple silicon runner; Blood 0.0.25 ships a macos-arm64 toolchain only
+    # (Intel macOS is cross-compile only upstream).
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" "$url"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.blood"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+          "$HOME/.blood/blood" --version
+          uname -m
+          sw_vers
+
+      - name: Fetch packages
+        working-directory: blood
+        run: blood pkg fetch
+
+      - name: Check
+        working-directory: blood
+        run: blood check
+
+      - name: Lint (fail on errors only)
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          blood lint --format=json > "$RUNNER_TEMP/lint.json" || true
+          jq -r '"lint: errors=\(.errors) warnings=\(.warnings) advice=\(.advice)"' "$RUNNER_TEMP/lint.json"
+          errors=$(jq -r '.errors' "$RUNNER_TEMP/lint.json")
+          if [ "$errors" != "0" ]; then
+            jq -r '.findings[] | select(.severity == "error") | "\(.span.file):\(.span.line):\(.span.col): \(.rule): \(.message)"' "$RUNNER_TEMP/lint.json"
+            exit 1
+          fi
+
+      - name: Native tests
+        working-directory: blood
+        run: blood test --engine native
+
+      - name: Release build
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          blood build --release -o openshelf
+          ls -l openshelf
+          file openshelf
+
+      - name: Report binary requirements
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          echo "--- linked libraries ---"
+          otool -L openshelf || true
+          echo "--- build version (minimum macOS) ---"
+          otool -l openshelf | awk '/LC_BUILD_VERSION/{f=1} f{print} /sdk/{if(f){f=0}}' || true
+          echo "--- code signature ---"
+          codesign -dv openshelf 2>&1 || true
+
+      - name: Smoke test built binary
+        run: |
+          set -euo pipefail
+          bash blood/ci/smoke.sh "$PWD/blood/openshelf" "$PWD/blood"
+
+      - name: Package portable archive
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *version: "\([^"]*\)".*/\1/p' blood/package.blood | head -1)
+          name="OpenShelf-Blood-${version}-macos-arm64"
+          stage="$RUNNER_TEMP/pkg/$name"
+          mkdir -p "$stage"
+          cp blood/openshelf "$stage/openshelf"
+          chmod 755 "$stage/openshelf"
+          cp -r blood/public "$stage/public"
+          cp LICENSE README.md "$stage/"
+          cp "blood/ci/macos/Start OpenShelf Blood.command" "$stage/Start OpenShelf Blood.command"
+          chmod 755 "$stage/Start OpenShelf Blood.command"
+          cp "blood/ci/macos/READ ME FIRST.txt" "$stage/READ ME FIRST.txt"
+          # Keep LF line endings and no AppleDouble files in the archive.
+          perl -pi -e 's/\r\n/\n/' "$stage/Start OpenShelf Blood.command" "$stage/READ ME FIRST.txt"
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/pkg" -czf "$RUNNER_TEMP/$name.tar.gz" "$name"
+          echo "ARCHIVE=$RUNNER_TEMP/$name.tar.gz" >> "$GITHUB_ENV"
+          tar -tzvf "$RUNNER_TEMP/$name.tar.gz"
+
+      - name: Run extracted archive from a path with spaces
+        run: |
+          set -euo pipefail
+          extract="$RUNNER_TEMP/OpenShelf Blood Test"
+          rm -rf "$extract"
+          mkdir -p "$extract"
+          tar -xzf "$ARCHIVE" -C "$extract"
+          dir="$extract/$(ls "$extract")"
+          [ -x "$dir/openshelf" ] || { echo "openshelf is not executable after extraction"; exit 1; }
+          [ -x "$dir/Start OpenShelf Blood.command" ] || { echo ".command is not executable after extraction"; exit 1; }
+          [ -f "$dir/public/index.html" ] || { echo "public/ missing from archive"; exit 1; }
+          [ -f "$dir/READ ME FIRST.txt" ] || { echo "READ ME FIRST.txt missing from archive"; exit 1; }
+          if grep -q $'\r' "$dir/Start OpenShelf Blood.command"; then echo ".command has CRLF line endings"; exit 1; fi
+          bash blood/ci/smoke.sh "$dir/openshelf" "$dir"
+
+      - name: Exercise the .command launcher
+        run: |
+          set -euo pipefail
+          extract="$RUNNER_TEMP/OpenShelf Blood Test"
+          dir="$extract/$(ls "$extract")"
+          work=$(mktemp -d)
+          mkdir -p "$work/bin"
+          cat > "$work/bin/open" <<'SH'
+          #!/bin/bash
+          printf '%s\n' "$*" > "$OPEN_LOG"
+          SH
+          chmod 755 "$work/bin/open"
+          export OPEN_LOG="$work/opened.txt"
+          port=18096
+          PATH="$work/bin:$PATH" OSHELF_PORT="$port" OSHELF_DATA="$work/data" OSHELF_UPNP=off \
+            bash "$dir/Start OpenShelf Blood.command" > "$work/launcher.log" 2>&1 &
+          launcher=$!
+          ok=0
+          i=0
+          while [ "$i" -lt 150 ]; do
+            if curl -fsS -o /dev/null "http://localhost:$port/" 2>/dev/null; then ok=1; break; fi
+            if ! kill -0 "$launcher" 2>/dev/null; then break; fi
+            sleep 0.1
+            i=$((i + 1))
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "launcher did not bring the server up"
+            cat "$work/launcher.log"
+            exit 1
+          fi
+          [ -s "$OPEN_LOG" ] || { echo "launcher did not call open"; cat "$work/launcher.log"; exit 1; }
+          grep -q "http://localhost:$port/" "$OPEN_LOG" || { echo "open got: $(cat "$OPEN_LOG")"; exit 1; }
+          pgrep -f "$dir/openshelf" >/dev/null || { echo "server process not found"; exit 1; }
+          # Simulate closing the Terminal window (SIGHUP) and check nothing is left.
+          kill -HUP "$launcher"
+          wait "$launcher" 2>/dev/null || true
+          i=0
+          while [ "$i" -lt 50 ]; do
+            if ! pgrep -f "$dir/openshelf" >/dev/null; then break; fi
+            sleep 0.1
+            i=$((i + 1))
+          done
+          if pgrep -f "$dir/openshelf" >/dev/null; then
+            echo "server still running after launcher closed"
+            pkill -f "$dir/openshelf" || true
+            exit 1
+          fi
+          if curl -fsS -o /dev/null "http://localhost:$port/" 2>/dev/null; then
+            echo "port $port still answering after launcher closed"
+            exit 1
+          fi
+          echo "launcher: started, opened browser URL, stopped server on close"
+          cat "$work/launcher.log"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openshelf-blood-macos-arm64
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error

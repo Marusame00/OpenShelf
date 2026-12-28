@@ -1,0 +1,106 @@
+OpenShelf Blood 1.2.1 for macOS (Apple silicon)
+================================================
+
+WHAT THIS IS
+OpenShelf is a small media server for folders you already own. It streams
+your videos, music and photos to your web browser and to DLNA/UPnP devices
+on your home network (smart TVs, game consoles, phones) without converting
+(transcoding) anything. This is the native "Blood" build: it needs no
+Node.js and no other software installed.
+
+WHICH DOWNLOAD DO I NEED?
+- Apple silicon Mac (M1, M2, M3, M4 or newer): use
+  OpenShelf-Blood-1.2.1-macos-arm64.tar.gz (this archive).
+- Intel Mac: not supported by this build. Blood 0.0.25 has no Intel macOS
+  toolchain, so there is no Intel download.
+
+Requires macOS 15 (Sequoia) or later on Apple silicon.
+
+HOW TO EXTRACT
+Double-click the .tar.gz file in Finder. macOS expands it into a folder
+named OpenShelf-Blood-1.2.1-macos-arm64. Keep all files in that folder
+together (openshelf, public, this file, and "Start OpenShelf Blood.command").
+You can move the folder anywhere, for example your Applications folder or
+your home folder.
+
+FIRST START: GATEKEEPER WARNING
+This build is not signed with an Apple Developer ID and is not notarized by
+Apple, so macOS Gatekeeper blocks it the first time. That is expected.
+To allow this one app only:
+  1. Double-click "Start OpenShelf Blood.command". macOS shows a warning
+     that it cannot be opened (or that it is from an unidentified developer).
+     Click Done.
+  2. Open the Apple menu > System Settings, then click Privacy & Security
+     in the sidebar.
+  3. Scroll down to the Security section.
+  4. Next to the message about "Start OpenShelf Blood.command" (or
+     "openshelf"), click "Open Anyway".
+  5. Enter your Mac login password and click OK.
+  6. A final warning appears: click "Open" to confirm.
+macOS remembers this choice for this app, so later starts work normally.
+The "Open Anyway" button only appears for about an hour after you tried to
+open the app; if it is missing, double-click the .command file again and
+check Privacy & Security right away.
+Do NOT turn off Gatekeeper or "Allow applications from anywhere" for the
+whole Mac. On macOS 15 and later, Control-clicking and choosing Open no
+longer bypasses this warning; use System Settings as above.
+
+HOW TO START AND STOP
+- Start: double-click "Start OpenShelf Blood.command". A Terminal window
+  opens, the server starts on port 8095, and your browser opens
+  http://localhost:8095.
+- Keep the Terminal window open while you use OpenShelf.
+- Stop: close the Terminal window, or click in it and press Ctrl-C. The
+  server stops with it; nothing is left running in the background.
+
+ADDING YOUR FOLDERS
+The first time, OpenShelf serves the folder it was started from. In the web
+UI, click "+ Folder" in the left sidebar and enter the path of a folder with
+your media (for example /Users/yourname/Movies), or pick a folder from the
+list. You can add several folders and remove them again at any time. The
+folders are remembered in the settings file described below.
+
+WHERE SETTINGS AND CACHE LIVE
+Your folders, sort settings and thumbnail settings are stored in:
+  ~/Library/Application Support/OpenShelf-Blood/sortstore.json
+Cached thumbnails are in:
+  ~/Library/Application Support/OpenShelf-Blood/thumbs
+To use a different data folder, start the server from Terminal with
+--data-dir <folder> (see "Starting from Terminal" below).
+
+FIREWALL AND LOCAL NETWORK PROMPTS
+- macOS may ask "Do you want the application 'openshelf' to accept incoming
+  network connections?" Click Allow. Without it, this Mac can still use
+  OpenShelf in its own browser, but TVs, consoles and phones on your network
+  cannot reach it.
+- macOS may also ask for Local Network access. Click Allow for the same
+  reason.
+- If a TV or console does not see OpenShelf, make sure the Mac and the device
+  are on the same network and that the firewall allows incoming connections
+  for "openshelf". You can also open http://<this-mac-ip>:8095 in the
+  device's browser or DLNA app.
+
+UPDATING
+Download the newer OpenShelf-Blood-...-macos-arm64.tar.gz, extract it, and
+replace the old folder with the new one. Your settings and thumbnails in
+~/Library/Application Support/OpenShelf-Blood are kept. You may need to
+approve the new copy in System Settings > Privacy & Security again.
+
+STARTING FROM TERMINAL (OPTIONAL)
+Open Terminal, go to the folder (replace the path with your own; keep the
+quotes if the path has spaces):
+  cd "/Users/yourname/Downloads/OpenShelf-Blood-1.2.1-macos-arm64"
+  ./openshelf --root "/Users/yourname/Movies"
+Useful flags: --root <folder> (repeatable), --port <n> (default 8095),
+--data-dir <folder>, --thumbs-dir <folder>, --help.
+Environment variables: OSHELF_PORT, OSHELF_DATA, OSHELF_PEERS,
+OSHELF_UPNP=off (disables DLNA discovery).
+
+NOTES AND LIMITS
+- Experimental macOS build: it is built and smoke-tested automatically on
+  GitHub's macOS runners, but has not been tested on a home network with
+  real TVs or consoles yet.
+- Thumbnails use the "sips" tool that ships with macOS. No ImageMagick or
+  other extra software is needed.
+- LAN use only: this build has no HTTPS. Do not expose it to the internet.
+- The server listens on all network interfaces on port 8095 by default.

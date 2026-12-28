@@ -90,7 +90,7 @@ jobs:
       - name: Smoke test built binary
         run: |
           set -euo pipefail
-          bash blood/ci/smoke-linux.sh "$PWD/blood/openshelf" "$PWD/blood"
+          bash blood/ci/smoke.sh "$PWD/blood/openshelf" "$PWD/blood"
 
       - name: Package portable archive
         run: |
@@ -117,7 +117,7 @@ jobs:
           dir="$extract/$(ls "$extract")"
           [ -x "$dir/openshelf" ] || { echo "openshelf is not executable after extraction"; exit 1; }
           [ -f "$dir/public/index.html" ] || { echo "public/ missing from archive"; exit 1; }
-          bash blood/ci/smoke-linux.sh "$dir/openshelf" "$dir"
+          bash blood/ci/smoke.sh "$dir/openshelf" "$dir"
 
       - name: Upload archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

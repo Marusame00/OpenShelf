@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Linux smoke test for the OpenShelf Blood server.
-# usage: smoke-linux.sh <openshelf-binary> <run-dir-containing-public>
+# Smoke test for the OpenShelf Blood server (Linux and macOS).
+# usage: smoke.sh <openshelf-binary> <run-dir-containing-public>
 # Runs the real binary against a temp data dir and media folder and checks
 # the HTTP, streaming, thumbnail and UPnP surfaces end to end.
 set -euo pipefail
 
-BIN=$(realpath "$1")
-RUN_DIR=$(realpath "$2")
+OS=$(uname -s)
+BIN="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
+RUN_DIR="$(cd "$2" && pwd -P)"
 PORT=${SMOKE_PORT:-18095}
 BASE="http://127.0.0.1:$PORT"
 
@@ -39,13 +40,20 @@ urlenc() {
 }
 
 start_server() {
-  ( cd "$RUN_DIR" && exec "$BIN" --root "$MEDIA" --port "$PORT" --data-dir "$DATA" ) > "$WORK/server.log" 2>&1 &
+  if [ "$OS" = "Darwin" ]; then
+    # Only system tools on PATH: proves thumbnails use the built-in sips and
+    # do not depend on ImageMagick being installed.
+    ( cd "$RUN_DIR" && PATH="/usr/bin:/bin:/usr/sbin:/sbin" exec "$BIN" --root "$MEDIA" --port "$PORT" --data-dir "$DATA" ) > "$WORK/server.log" 2>&1 &
+  else
+    ( cd "$RUN_DIR" && exec "$BIN" --root "$MEDIA" --port "$PORT" --data-dir "$DATA" ) > "$WORK/server.log" 2>&1 &
+  fi
   PID=$!
-  local i
-  for i in $(seq 1 150); do
+  local i=0
+  while [ "$i" -lt 150 ]; do
     if curl -fsS -o /dev/null "$BASE/" 2>/dev/null; then return 0; fi
     if ! kill -0 "$PID" 2>/dev/null; then fail "server exited during startup"; fi
     sleep 0.1
+    i=$((i + 1))
   done
   fail "server did not answer on $BASE within 15s"
 }
@@ -56,15 +64,45 @@ stop_server() {
   PID=""
 }
 
-command -v convert >/dev/null || fail "ImageMagick convert not found"
-command -v identify >/dev/null || fail "ImageMagick identify not found"
 command -v python3 >/dev/null || fail "python3 not found"
+if [ "$OS" != "Darwin" ]; then
+  command -v convert >/dev/null || fail "ImageMagick convert not found"
+  command -v identify >/dev/null || fail "ImageMagick identify not found"
+fi
 
 mkdir -p "$MEDIA/Movies" "$EXTRA"
 head -c 1048576 /dev/urandom > "$MEDIA/Movies/clip.mp4"
 : > "$MEDIA/Movies/empty.mp4"
-convert -size 800x600 gradient:red-blue "$MEDIA/Movies/poster.jpg"
+if [ "$OS" = "Darwin" ]; then
+  # Build the fixture with python3 (PNG) + sips (JPEG): no ImageMagick needed.
+  python3 - "$WORK/poster.png" 800 600 <<'PY'
+import struct, sys, zlib
+path, w, h = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+rows = b"".join(b"\x00" + bytes([200, 40, 40]) * w for _ in range(h))
+def chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+png = (b"\x89PNG\r\n\x1a\n"
+       + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+       + chunk(b"IDAT", zlib.compress(rows))
+       + chunk(b"IEND", b""))
+open(path, "wb").write(png)
+PY
+  sips -s format jpeg -z 600 800 "$WORK/poster.png" --out "$MEDIA/Movies/poster.jpg" >/dev/null
+  sips -s format jpeg -z 80 100 "$WORK/poster.png" --out "$MEDIA/Movies/small.jpg" >/dev/null
+else
+  convert -size 800x600 gradient:red-blue "$MEDIA/Movies/poster.jpg"
+  convert -size 100x80 gradient:red-blue "$MEDIA/Movies/small.jpg"
+fi
 [ -s "$MEDIA/Movies/poster.jpg" ] || fail "fixture image not created"
+[ -s "$MEDIA/Movies/small.jpg" ] || fail "small fixture image not created"
+
+image_dim() {
+  if [ "$OS" = "Darwin" ]; then
+    sips -g pixelWidth -g pixelHeight "$1" 2>/dev/null | awk '/pixelWidth/{w=$2} /pixelHeight/{h=$2} END{if (w && h) print w "x" h}'
+  else
+    identify -format '%wx%h' "$1"
+  fi
+}
 
 start_server
 pass "server started"
@@ -121,7 +159,7 @@ pass "stream full body matches"
 
 CODE=$(curl -sS -o "$WORK/range.bin" -w '%{http_code}' -H 'Range: bytes=100-199' "$STREAM")
 [ "$CODE" = "206" ] || fail "range status $CODE"
-dd if="$ORIG" bs=1 skip=100 count=100 of="$WORK/range.expect" status=none
+dd if="$ORIG" bs=1 skip=100 count=100 of="$WORK/range.expect" 2>/dev/null
 cmp "$WORK/range.expect" "$WORK/range.bin" || fail "range bytes differ"
 pass "stream Range bytes=100-199 matches"
 
@@ -152,16 +190,24 @@ CODE=$(curl -sS -o "$WORK/empty2.bin" -w '%{http_code}' -H 'Range: bytes=0-99' "
 [ ! -s "$WORK/empty2.bin" ] || fail "0-byte Range returned a body"
 pass "0-byte file returns 200 with empty body for GET and Range"
 
-# --- thumbnails through ImageMagick ----------------------------------------
+# --- thumbnails (sips on macOS, ImageMagick on Linux) -----------------------
 curl -fsS -X PUT -H 'Content-Type: application/json' -d '{"enabled":true,"maxMb":50}' "$BASE/api/thumbs" | grep -q '"enabled":true' || fail "enable thumbs failed"
 CODE=$(curl -sS -o "$WORK/thumb.jpg" -w '%{http_code}' "$BASE/api/thumb?root=$(urlenc "$ROOT_ID")&path=Movies/poster.jpg&size=tn")
 [ "$CODE" = "200" ] || fail "thumbnail status $CODE"
 MAGIC=$(head -c 2 "$WORK/thumb.jpg" | od -An -tx1 | tr -d ' \n')
 [ "$MAGIC" = "ffd8" ] || fail "thumbnail is not a JPEG (magic $MAGIC)"
-DIM=$(identify -format '%wx%h' "$WORK/thumb.jpg")
+DIM=$(image_dim "$WORK/thumb.jpg")
 [ "$DIM" = "160x120" ] || fail "thumbnail dimensions $DIM, expected 160x120"
+CODE=$(curl -sS -o "$WORK/small.jpg" -w '%{http_code}' "$BASE/api/thumb?root=$(urlenc "$ROOT_ID")&path=Movies/small.jpg&size=tn")
+[ "$CODE" = "200" ] || fail "small thumbnail status $CODE"
+DIM_SMALL=$(image_dim "$WORK/small.jpg")
+[ "$DIM_SMALL" = "100x80" ] || fail "small thumbnail dimensions $DIM_SMALL, expected 100x80 (no upscaling)"
 ls "$DATA/thumbs"/*.jpg >/dev/null 2>&1 || fail "thumbnail not cached in $DATA/thumbs"
-pass "thumbnail generated via ImageMagick ($DIM JPEG)"
+if [ "$OS" = "Darwin" ]; then
+  pass "thumbnail generated via sips ($DIM and $DIM_SMALL JPEGs)"
+else
+  pass "thumbnail generated via ImageMagick ($DIM and $DIM_SMALL JPEGs)"
+fi
 
 # --- UPnP device.xml and SOAP Browse ---------------------------------------
 DEV=$(curl -fsS "$BASE/upnp/device.xml")
@@ -180,7 +226,11 @@ grep -q '<TotalMatches>' <<<"$RESP" || fail "SOAP Browse missing TotalMatches"
 pass "SOAP Browse returned DIDL-Lite"
 
 # --- SSDP M-SEARCH (best effort: depends on the runner network) ------------
-LAN_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+if [ "$OS" = "Darwin" ]; then
+  LAN_IP=$(python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(("8.8.8.8",80)); print(s.getsockname()[0])' 2>/dev/null || true)
+else
+  LAN_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+fi
 if [ -n "$LAN_IP" ]; then
   if python3 - "$LAN_IP" <<'PY'
 import socket, sys, time
