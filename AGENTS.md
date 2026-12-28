@@ -29,7 +29,7 @@ extra is a size-capped photo thumbnail cache that can be switched off. Zero npm 
 ## Build / check / run
 
 - No build step and no package manager install (zero runtime deps). Syntax
-  gate before manual testing: `node --check src/*.js server.js public/app.js`
+  gate before manual testing: `for f in server.js src/*.js public/app.js; do node --check "$f"; done`
 - Run: `node server.js --root <folder> --port 8090` then open
   `http://localhost:8090`.
 - Windows convenience: `start.bat` (opens browser + serves), `stop.bat`
