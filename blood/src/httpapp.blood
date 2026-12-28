@@ -244,10 +244,11 @@ fn qparam(query: str, key: str) -> str {
 
 fn find_root_in(st: ServerState, id: str) -> Option<Root> {
     if id.len() == 0 { return .None }
-    let want: str = ascii_lower(to_slash(id))
+    let want: str = root_id_for(to_slash(id))
+    let want_ci: str = ascii_lower(want.clone())
     let found: Option<Root> = .None
     for i in 0..st.roots.len() {
-        if st.roots[i].id == want || ascii_lower(st.roots[i].name.clone()) == want {
+        if st.roots[i].id == want || ascii_lower(st.roots[i].name.clone()) == want_ci {
             found = .Some(Root {
                 id: st.roots[i].id.clone(),
                 path: st.roots[i].path.clone(),
@@ -1127,7 +1128,7 @@ fn serve_roots(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, r: Req) needs {
         }
     }
     if r.method == "DELETE" {
-        let id: str = ascii_lower(to_slash(qparam(r.query, "id")))
+        let id: str = root_id_for(to_slash(qparam(r.query, "id")))
         if id.len() == 0 {
             let _ = send_json(fd, 400, error_json("BAD_ROOT", "id required"), head_only)
             return

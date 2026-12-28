@@ -329,7 +329,12 @@ fn root_info_for(roots: Vec<Root>, abs: str) -> Option<Root> {
     let lower: str = ascii_lower(abs)
     for i in 0..roots.len() {
         let rp: str = ascii_lower(roots[i].path.clone())
-        if lower == rp || starts_with_ci(lower.clone(), std.text.concat(rp.clone(), "/")) {
+        let hit: bool = if is_windows_host() {
+            lower == rp || starts_with_ci(lower.clone(), std.text.concat(rp.clone(), "/"))
+        } else {
+            abs == roots[i].path || abs.starts_with(std.text.concat(roots[i].path.clone(), "/"))
+        }
+        if hit {
             return .Some(Root { id: roots[i].id.clone(), path: roots[i].path.clone(), name: roots[i].name.clone() })
         }
     }
