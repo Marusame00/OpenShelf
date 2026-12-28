@@ -1,0 +1,123 @@
+name: Blood Linux
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'blood/**'
+      - '.github/workflows/blood-linux.yml'
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: '0.0.25'
+  BLOOD_SHA256: '0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84'
+  BLOOD_CC: clang-16
+
+jobs:
+  linux-x64:
+    # Oldest GitHub-hosted Ubuntu still available: glibc 2.35 floor.
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Clang 16 (LLVM apt repo)
+        run: |
+          set -euo pipefail
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/apt-llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/apt-llvm.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-16 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends clang-16
+          clang-16 --version
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" "$url"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$HOME/.blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$HOME/.blood"
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+          "$HOME/.blood/blood" --version
+
+      - name: Check
+        working-directory: blood
+        run: blood check
+
+      - name: Lint (fail on errors only)
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          blood lint --format=json > "$RUNNER_TEMP/lint.json" || true
+          jq -r '"lint: errors=\(.errors) warnings=\(.warnings) advice=\(.advice)"' "$RUNNER_TEMP/lint.json"
+          errors=$(jq -r '.errors' "$RUNNER_TEMP/lint.json")
+          if [ "$errors" != "0" ]; then
+            jq -r '.findings[] | select(.severity == "error") | "\(.span.file):\(.span.line):\(.span.col): \(.rule): \(.message)"' "$RUNNER_TEMP/lint.json"
+            exit 1
+          fi
+
+      - name: Native tests
+        working-directory: blood
+        run: blood test --engine native
+
+      - name: Release build
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          blood build --release -o openshelf
+          ls -l openshelf
+          file openshelf
+
+      - name: Report binary requirements
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          echo "--- ldd ---"
+          ldd openshelf || true
+          echo "--- NEEDED ---"
+          readelf -d openshelf | grep NEEDED || true
+          echo "--- highest GLIBC symbol version ---"
+          objdump -T openshelf | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 || true
+
+      - name: Smoke test built binary
+        run: |
+          set -euo pipefail
+          bash blood/ci/smoke-linux.sh "$PWD/blood/openshelf" "$PWD/blood"
+
+      - name: Package portable archive
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *version: "\([^"]*\)".*/\1/p' blood/package.blood | head -1)
+          name="OpenShelf-Blood-${version}-linux-x64"
+          stage="$RUNNER_TEMP/pkg/$name"
+          mkdir -p "$stage"
+          cp blood/openshelf "$stage/openshelf"
+          chmod 755 "$stage/openshelf"
+          cp -r blood/public "$stage/public"
+          cp LICENSE README.md "$stage/"
+          tar -C "$RUNNER_TEMP/pkg" -czf "$RUNNER_TEMP/$name.tar.gz" "$name"
+          echo "ARCHIVE=$RUNNER_TEMP/$name.tar.gz" >> "$GITHUB_ENV"
+          tar -tzvf "$RUNNER_TEMP/$name.tar.gz"
+
+      - name: Run extracted archive
+        run: |
+          set -euo pipefail
+          extract="$RUNNER_TEMP/extract"
+          rm -rf "$extract"
+          mkdir -p "$extract"
+          tar -xzf "$ARCHIVE" -C "$extract"
+          dir="$extract/$(ls "$extract")"
+          [ -x "$dir/openshelf" ] || { echo "openshelf is not executable after extraction"; exit 1; }
+          [ -f "$dir/public/index.html" ] || { echo "public/ missing from archive"; exit 1; }
+          bash blood/ci/smoke-linux.sh "$dir/openshelf" "$dir"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openshelf-blood-linux-x64
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
