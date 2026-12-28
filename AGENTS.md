@@ -60,6 +60,71 @@ extra is a size-capped photo thumbnail cache that can be switched off. Zero npm 
   `TestForceReplace` (forces replace in silent mode), plus `/O<dir>` for output.
   Never run the replace path against the real JS install in tests.
 
+## Build (Blood)
+
+The native port lives in `blood/` (package `openshelf`, entry `openshelf.main`,
+sources in `blood/src/*.blood`, UI in `blood/public/`). It is a separate build
+from the Node server and shares only `public/` assets and the packaging scripts
+in `build/`.
+
+Toolchain: Blood **0.0.25** (`blood --version`). Windows needs Clang 16+,
+`lld-link`, the MSVC C++ libraries and the Windows SDK; if the linker reports
+`could not open 'msvcrt.lib'`, point `LIB` (and `INCLUDE`) at the VS Build Tools
+and Windows SDK `lib` folders. On this machine Blood is at
+`C:\Users\marus\Blood-Language\blood\bin\blood.exe` and already on `PATH`.
+
+```sh
+cd blood
+blood pkg fetch                      # materialise deps from package.lock
+blood check                          # type/effect/service gate
+blood lint                           # CI fails on errors only; warnings/advice are informational
+blood test --engine vm               # pure tests, no linker needed (fastest inner loop)
+blood test --engine native           # disk/network tests, needs the native toolchain
+blood build                          # -> blood/openshelf.exe
+blood build --release -o openshelf   # what the Linux CI builds
+```
+
+`blood/package.lock` pins every dependency (`http`, `image`, `html`, `schedule`,
+`tls`, `tls.io`) to `anomalyco/blood` commit `427981f4` (tag `v0.0.25`). Bump it
+with `blood pkg update` when moving the toolchain, and keep `version:` in
+`package.blood` in step with the release tag — the Linux/macOS workflows read it
+with `sed` to name the archives.
+
+Smoke test (what CI runs against the built binary, Linux and macOS):
+
+```sh
+bash blood/ci/smoke.sh "$PWD/blood/openshelf.exe" "$PWD/blood"
+```
+
+It starts the real binary on port 18095 (`SMOKE_PORT` to override) against a
+temp data dir and media folder, then checks the UI, roots add/remove, browse,
+sort persistence across a restart, full/Range/suffix/416/HEAD/0-byte streaming,
+thumbnails, `device.xml`, SOAP `Browse` and (best effort) SSDP. Needs `python3`
+and, on Linux, ImageMagick `convert`/`identify`; macOS uses the built-in `sips`.
+
+Windows packaging is in the section above (`build/launcher-blood.cs`,
+`build/build-blood-win.js`, `build/openshelf-blood.iss`). `blood/*.exe`,
+`blood/out/` and `blood/icon/` are git-ignored, so a build never dirties the tree.
+
+Gotchas specific to the Blood build:
+
+- **LAN-only.** `pkg/http`'s TLS and cryptography are pre-alpha and unaudited;
+  do not expose the Blood server to the internet or add HTTPS support without
+  saying so in the README.
+- **`public/` is resolved at runtime, not compiled in.** `resolve_public_dir`
+  tries `cwd/blood/public`, `cwd/public`, `<exe>/../../public`,
+  `<exe>/../public`, `<exe>/public`, then falls back to `cwd/public`. A packaged
+  build must ship `public/` next to the exe (or one level up); running from the
+  repo root works because of the first two candidates.
+- **Default port 8095 and data dir `%LOCALAPPDATA%\OpenShelf-Blood`** for the
+  packaged Blood build (the Node server uses 8090 and its own store) — keep them
+  distinct so both can run side by side.
+- **`pkg/` is vendored and read-only** — fix library behaviour upstream in Blood
+  and re-fetch; never patch the fetched packages.
+- Keep the port at parity with `src/*.js`: a route or setting added to the Node
+  server needs the same behaviour in `blood/src/*.blood`, and the smoke script
+  is the cheapest place to prove it.
+
 ## Conventions / gotchas (hard-won — see also the `zero-dep-media-server` skill)
 
 - **Keep zero runtime dependencies.** Use only Node built-ins (`http`, `fs`,
