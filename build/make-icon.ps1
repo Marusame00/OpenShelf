@@ -1,11 +1,23 @@
 # build/make-icon.ps1 — render the OpenShelf "OS" mark at several sizes.
 # Palette comes from public/style.css: --bg #101418, --accent #4da3ff,
 # --accent2 #7cc7ff, --border #2b3642. Output: build/icon/<size>.png
+param(
+  [string]$OutDir = (Join-Path $PSScriptRoot 'icon'),
+  [string]$Bg = '#101418',
+  [string]$Accent = '#4da3ff',
+  [string]$Accent2 = '#7cc7ff',
+  [string]$Border = '#2b3642'
+)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
-$outDir = Join-Path $PSScriptRoot 'icon'
+$outDir = $OutDir
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+$bgColor = [System.Drawing.ColorTranslator]::FromHtml($Bg)
+$accentColor = [System.Drawing.ColorTranslator]::FromHtml($Accent)
+$accent2Color = [System.Drawing.ColorTranslator]::FromHtml($Accent2)
+$borderColor = [System.Drawing.ColorTranslator]::FromHtml($Border)
 
 $sizes = 16, 24, 32, 48, 64, 128, 256
 
@@ -29,10 +41,10 @@ foreach ($s in $sizes) {
   $path.AddArc($pad, $pad + $side - $d, $d, $d, 90, 90)
   $path.CloseFigure()
 
-  $plate = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 16, 20, 24))
+  $plate = New-Object System.Drawing.SolidBrush($bgColor)
   $g.FillPath($plate, $path)
   if ($s -ge 32) {
-    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 43, 54, 66), [Math]::Max(1, $s / 64))
+    $pen = New-Object System.Drawing.Pen($borderColor, [Math]::Max(1, $s / 64))
     $g.DrawPath($pen, $path)
     $pen.Dispose()
   }
@@ -44,7 +56,7 @@ foreach ($s in $sizes) {
   $fmt.Alignment = [System.Drawing.StringAlignment]::Center
   $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
   $rect = New-Object System.Drawing.RectangleF(0, 0, $s, $s)
-  $brush = New-Object System.Drawing.Drawing2D.LinearGradientBrush($rect, [System.Drawing.Color]::FromArgb(255, 77, 163, 255), [System.Drawing.Color]::FromArgb(255, 124, 199, 255), 45.0)
+  $brush = New-Object System.Drawing.Drawing2D.LinearGradientBrush($rect, $accentColor, $accent2Color, 45.0)
   # Nudge down slightly: cap-height centring looks high otherwise.
   $textRect = New-Object System.Drawing.RectangleF(0, [single]($s * 0.02), $s, $s)
   $g.DrawString('OS', $font, $brush, $textRect, $fmt)

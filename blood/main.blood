@@ -28,10 +28,10 @@ fn dir_exists(p: str) -> bool needs { std.sys.Fs } {
 }
 
 fn resolve_public_dir(cwd: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let c0: str = path_join(cwd, "blood/public")
+    if dir_exists(c0) { return c0 }
     let c1: str = path_join(cwd, "public")
     if dir_exists(c1) { return c1 }
-    let c2: str = path_join(cwd, "blood/public")
-    if dir_exists(c2) { return c2 }
     let exe: str = try { std.sys.Process.self_path()? } catch {
         std.sys.IoError { .. } => return c1,
     }

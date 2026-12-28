@@ -7,7 +7,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const iconDir = path.join(here, 'icon');
+const iconDir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(here, 'icon');
+const out = process.argv[3] ? path.resolve(process.argv[3]) : path.join(here, 'icon.ico');
 const sizes = [16, 24, 32, 48, 64, 128, 256];
 
 const images = sizes.map((s) => {
@@ -39,6 +40,5 @@ for (const img of images) {
 }
 
 const ico = Buffer.concat([header, ...entries, ...images.map((i) => i.data)]);
-const out = path.join(here, 'icon.ico');
 fs.writeFileSync(out, ico);
 console.log(`wrote ${out} (${ico.length} bytes, ${images.length} sizes)`);

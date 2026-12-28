@@ -11,3 +11,4 @@ build/icon/
 build/tools/
 blood/out/
 blood/*.exe
+blood/icon/

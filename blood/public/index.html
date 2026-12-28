@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a0a0b">
+  <title>OpenShelf</title>
+  <link rel="icon" href="/public/favicon.ico">
+  <link rel="stylesheet" href="/public/style.css">
+</head>
+<body>
+  <header id="topbar">
+    <button id="btn-menu" title="Libraries" aria-label="Toggle libraries">☰</button>
+    <h1>OpenShelf</h1>
+    <div id="nav-crumbs" class="crumbs"></div>
+    <div id="top-actions">
+      <button id="btn-add-root" title="Add a library folder">+ Folder</button>
+    </div>
+  </header>
+
+  <main id="layout">
+    <div id="backdrop"></div>
+    <aside id="sidebar">
+      <h2 class="sidebar-title">Libraries <button id="btn-close-menu" aria-label="Close libraries">✕</button></h2>
+      <section>
+        <h2>Libraries</h2>
+        <ul id="root-list"></ul>
+        <form id="add-root-form" class="hidden">
+          <input id="add-root-path" type="text" placeholder="C:/path/to/media" autocomplete="off">
+          <button type="submit">Add</button>
+          <button type="button" id="add-root-cancel">Cancel</button>
+        </form>
+      </section>
+      <section>
+        <h2>Default sort</h2>
+        <p class="hint">Applies to folders without their own sort.</p>
+        <div class="row">
+          <select id="default-key"></select>
+          <select id="default-dir">
+            <option value="asc">Ascending</option>
+            <option value="desc">Descending</option>
+          </select>
+        </div>
+      </section>
+      <section id="thumbs-section">
+        <h2>Thumbnail cache</h2>
+        <label class="big-check"><input type="checkbox" id="thumbs-enabled"> Cache photo thumbnails</label>
+        <p class="hint">Needed for photo previews on Xbox/DLNA. Unchecking deletes the cache folder.</p>
+        <div class="row">
+          <label for="thumbs-max">Max size (MB)</label>
+          <input type="number" id="thumbs-max" min="10" step="50">
+          <button type="button" id="thumbs-clear">Clear now</button>
+        </div>
+        <p class="hint" id="thumbs-usage"></p>
+      </section>
+      <section class="about">
+        <p>OpenShelf serves files exactly as stored — no transcoding. The only files it generates are optional photo thumbnails.</p>
+      </section>
+    </aside>
+
+    <section id="content">
+      <div id="sortbar">
+        <label for="sort-key">Sort</label>
+        <select id="sort-key"></select>
+        <select id="sort-dir">
+          <option value="asc">Ascending</option>
+          <option value="desc">Descending</option>
+        </select>
+        <button id="btn-save-sort">Save for this folder</button>
+        <button id="btn-reset-sort" title="Use the default again">Inherit</button>
+        <span id="sort-origin" class="origin"></span>
+      </div>
+
+      <div id="folder-actions" class="hidden">
+        <p id="manual-hint"></p>
+        <button id="btn-manual-done">Done arranging</button>
+      </div>
+
+      <ul id="entry-list"></ul>
+      <p id="empty-hint" class="hidden">This folder is empty.</p>
+      <p id="load-error" class="hidden"></p>
+    </section>
+  </main>
+
+  <div id="player-modal" class="hidden">
+    <div class="modal-box">
+      <button id="player-close" aria-label="Close">&times;</button>
+      <h3 id="player-name"></h3>
+      <div id="player-body"></div>
+    </div>
+  </div>
+
+  <script src="/public/app.js" type="module"></script>
+</body>
+</html>
