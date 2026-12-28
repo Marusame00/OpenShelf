@@ -1,0 +1,958 @@
+/// UPnP/DLNA media server: SSDP discovery + ContentDirectory (port of src/upnp.js).
+///
+/// Two surfaces, same library:
+///   - SSDP discovery: joins 239.255.255.250:1900, answers M-SEARCH for the
+///     device type, rootdevice, ssdp:all, our UDN and both service types, and
+///     announces NOTIFY alive every 60s (multicast, broadcast, OSHELF_PEERS).
+///   - Device description + ContentDirectory served on the HTTP server under
+///     /upnp/*. SOAP Browse walks the same library/sortstore logic as the web
+///     UI, so per-folder sort memory applies to DLNA clients too.
+namespace openshelf
+
+pub const SSDP_ADDR: str = "239.255.255.250"
+pub const SSDP_PORT: u16 = 1900
+pub const DEVICE_TYPE: str = "urn:schemas-upnp-org:device:MediaServer:1"
+pub const CONTENT_DIR: str = "urn:schemas-upnp-org:service:ContentDirectory:1"
+pub const CONN_MGR: str = "urn:schemas-upnp-org:service:ConnectionManager:1"
+pub const XML_DECL: str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+
+pub struct UpnpCtx {
+    pub base: str,
+    pub udn: str,
+    pub lan: str,
+    pub server: str,
+}
+
+pub struct UpnpSetup {
+    pub ctx: UpnpCtx,
+    pub handle: std.sys.Thread<()>,
+}
+
+pub fn UpnpCtx.empty() -> UpnpCtx {
+    UpnpCtx { base: "", udn: "", lan: "", server: "" }
+}
+
+pub fn UpnpCtx.dup(c: UpnpCtx) -> UpnpCtx {
+    UpnpCtx { base: c.base.clone(), udn: c.udn.clone(), lan: c.lan.clone(), server: c.server.clone() }
+}
+
+// ---- pure text helpers -----------------------------------------------------
+
+pub fn xml_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '\'' { out.push_str("&apos;") }
+        else { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The ST header of an M-SEARCH datagram, or None when the datagram is not
+/// an M-SEARCH. A missing or empty ST answers the device type, like the JS.
+pub fn parse_msearch(text: str) -> Option<str> {
+    if !text.contains("M-SEARCH") { return .None }
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if starts_with_ci(line, "ST:") {
+            let v: str = line[3..line.len()].trim()
+            if v.len() > 0 { return .Some(v.clone()) }
+            return .Some(DEVICE_TYPE)
+        }
+    }
+    .Some(DEVICE_TYPE)
+}
+
+pub fn ssdp_should_answer(st: str, udn: str) -> bool {
+    st == "ssdp:all" || st == "upnp:rootdevice" || st == DEVICE_TYPE || st == CONTENT_DIR || st == CONN_MGR || st.contains(udn)
+}
+
+pub fn ssdp_usn(st: str, udn: str) -> str {
+    if st == CONTENT_DIR || st == CONN_MGR {
+        "${udn}::${st}"
+    } else {
+        "${udn}::${DEVICE_TYPE}"
+    }
+}
+
+pub fn ssdp_reply_text(st: str, udn: str, base: str, date: str, server: str) -> str {
+    let usn: str = ssdp_usn(st, udn)
+    "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nDATE: ${date}\r\nEXT:\r\nLOCATION: ${base}/upnp/device.xml\r\nSERVER: ${server}\r\nST: ${st}\r\nUSN: ${usn}\r\nBOOTID.UPNP.ORG: 1\r\n\r\n"
+}
+
+pub fn announce_text(nts: str, udn: str, base: str, server: str) -> str {
+    "NOTIFY * HTTP/1.1\r\nHOST: ${SSDP_ADDR}:${SSDP_PORT}\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION: ${base}/upnp/device.xml\r\nNT: ${DEVICE_TYPE}\r\nNTS: ${nts}\r\nSERVER: ${server}\r\nUSN: ${udn}::${DEVICE_TYPE}\r\nBOOTID.UPNP.ORG: 1\r\n\r\n"
+}
+
+/// Namespace-tolerant SOAP field extraction (value URL-decoded), mirroring
+/// the JS regex `(?:[\w-]+:)?NAME(?:[^>]*)>([\s\S]*?)<\/`.
+pub fn soap_field(body: str, name: str) -> Option<str> {
+    let lower_body: str = ascii_lower(body)
+    let lower_name: str = ascii_lower(name)
+    let bl: [u8] = lower_body
+    let nl: [u8] = lower_name
+    let n: u64 = nl.len()
+    if n == 0 || bl.len() < n { return .None }
+    let i: u64 = 0
+    while i + n <= bl.len() {
+        let matched: bool = true
+        for k in 0..n {
+            if bl[i + k] != nl[k] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let j: u64 = i + n
+            while j < bl.len() && bl[j] != '>' { j += 1 }
+            if j < bl.len() {
+                let k2: u64 = j + 1
+                let end: u64 = bl.len()
+                let found: bool = false
+                while k2 + 1 < bl.len() {
+                    if bl[k2] == '<' && bl[k2 + 1] == '/' {
+                        end = k2
+                        found = true
+                        break
+                    }
+                    k2 += 1
+                }
+                if found {
+                    let raw: str = body[j + 1..end].trim()
+                    let buf: str = ""
+                    let ok: bool = try { std.url.decode_segment(raw.clone(), mut buf)?; true } catch {
+                        std.Malformed { .. } => false,
+                    }
+                    if ok { return .Some(buf) }
+                    return .Some(raw.clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn pad2(v: i64) -> str {
+    if v < 10 { "0${v}" } else { "${v}" }
+}
+
+pub fn fmt_duration(sec: f64) -> str {
+    let s: i64 = if sec >= 0.0 { (sec + 0.5).to_i64() } else { (sec - 0.5).to_i64() }
+    let h: i64 = s / 3600
+    let m: i64 = (s % 3600) / 60
+    let r: i64 = s % 60
+    "${h}:${pad2(m)}:${pad2(r)}"
+}
+
+pub fn object_id_for(abs: str) -> str {
+    let native: str = from_slash(abs)
+    let bytes: [u8] = native
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+pub fn object_id_to_path(oid: str) -> Option<str> {
+    let bytes: [u8] = oid
+    let decoded: Vec<u8> = try { std.enc.base64_decode_vec(bytes, std.enc.Base64.UrlNoPad)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let text: str = try { std.text.from_utf8(decoded)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if text.len() == 0 { return .None }
+    if path_is_abs(text.clone()) { .Some(path_normalize(text)) } else { .Some(path_abs("", text)) }
+}
+
+fn parse_leading_u64(s: str) -> u64 {
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') { i += 1 }
+    let neg: bool = false
+    if i < bytes.len() && bytes[i] == '-' {
+        neg = true
+        i += 1
+    } else if i < bytes.len() && bytes[i] == '+' {
+        i += 1
+    }
+    let start: u64 = i
+    let v: u64 = 0
+    while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+        v = v * 10 + (bytes[i] - '0').to_u64()
+        i += 1
+    }
+    if i == start || neg { return 0 }
+    v
+}
+
+// ---- device / scpd / soap xml ---------------------------------------------
+
+pub fn device_xml(udn: str) -> str {
+    let body: str = "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">
+<specVersion><major>1</major><minor>0</minor></specVersion>
+<device>
+<deviceType>${DEVICE_TYPE}</deviceType>
+<friendlyName>OpenShelf Blood</friendlyName>
+<manufacturer>OpenShelf</manufacturer>
+<modelDescription>Self-hosted media server - direct streaming, per-folder sort memory</modelDescription>
+<modelName>OpenShelf Blood</modelName>
+<modelNumber>0.1</modelNumber>
+<UDN>${udn}</UDN>
+<serviceList>
+<service><serviceType>${CONTENT_DIR}</serviceType><serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId><SCPDURL>/upnp/scpd.xml</SCPDURL><controlURL>/upnp/control</controlURL><eventSubURL>/upnp/event</eventSubURL></service>
+<service><serviceType>${CONN_MGR}</serviceType><serviceId>urn:upnp-org:serviceId:ConnectionManager</serviceId><SCPDURL>/upnp/cm_scpd.xml</SCPDURL><controlURL>/upnp/cm_control</controlURL><eventSubURL>/upnp/event</eventSubURL></service>
+</serviceList>
+<presentationURL>/</presentationURL>
+</device>
+</root>"
+    std.text.concat(XML_DECL, body)
+}
+
+pub fn cds_scpd_xml() -> str {
+    let body: str = "<scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">
+<specVersion><major>1</major><minor>0</minor></specVersion>
+<actionList>
+<action><name>Browse</name><argumentList>
+<argument><name>ObjectID</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_ObjectID</relatedStateVariable></argument>
+<argument><name>BrowseFlag</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_BrowseFlag</relatedStateVariable></argument>
+<argument><name>Filter</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Filter</relatedStateVariable></argument>
+<argument><name>StartingIndex</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Index</relatedStateVariable></argument>
+<argument><name>RequestedCount</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_Count</relatedStateVariable></argument>
+<argument><name>SortCriteria</name><direction>in</direction><relatedStateVariable>A_ARG_TYPE_SortCriteria</relatedStateVariable></argument>
+<argument><name>Result</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Result</relatedStateVariable></argument>
+<argument><name>NumberReturned</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Count</relatedStateVariable></argument>
+<argument><name>TotalMatches</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_Count</relatedStateVariable></argument>
+<argument><name>UpdateID</name><direction>out</direction><relatedStateVariable>A_ARG_TYPE_UpdateID</relatedStateVariable></argument>
+</argumentList></action>
+<action><name>GetSearchCapabilities</name><argumentList><argument><name>SearchCaps</name><direction>out</direction><relatedStateVariable>SearchCapabilities</relatedStateVariable></argument></argumentList></action>
+<action><name>GetSortCapabilities</name><argumentList><argument><name>SortCaps</name><direction>out</direction><relatedStateVariable>SortCapabilities</relatedStateVariable></argument></argumentList></action>
+<action><name>GetSystemUpdateID</name><argumentList><argument><name>Id</name><direction>out</direction><relatedStateVariable>SystemUpdateID</relatedStateVariable></argument></argumentList></action>
+<action><name>GetServiceDescription</name><argumentList><argument><name>ServiceDescription</name><direction>out</direction><relatedStateVariable>ServiceDescription</relatedStateVariable></argument></argumentList></action>
+</actionList>
+<serviceStateTable>
+<stateVariable sendEvents=\"no\"><name>SystemUpdateID</name><dataType>ui4</dataType></stateVariable>
+<stateVariable><name>SearchCapabilities</name><dataType>string</dataType></stateVariable>
+<stateVariable><name>SortCapabilities</name><dataType>string</dataType></stateVariable>
+<stateVariable><name>ServiceDescription</name><dataType>string</dataType></stateVariable>
+<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_ObjectID</name><dataType>string</dataType></stateVariable>
+<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_Result</name><dataType>string</dataType></stateVariable>
+<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_BrowseFlag</name><dataType>string</dataType><allowedValueList><allowedValue>BrowseMetadata</allowedValue><allowedValue>BrowseDirectChildren</allowedValue></allowedValueList></stateVariable>
+<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_Filter</name><dataType>string</dataType></stateVariable>
+<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_Index</name><dataType>ui4</dataType></stateVariable>
+<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_Count</name><dataType>ui4</dataType></stateVariable>
+<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_SortCriteria</name><dataType>string</dataType></stateVariable>
+<stateVariable sendEvents=\"no\"><name>A_ARG_TYPE_UpdateID</name><dataType>ui4</dataType></stateVariable>
+</serviceStateTable>
+</scpd>"
+    std.text.concat(XML_DECL, body)
+}
+
+pub fn cm_scpd_xml() -> str {
+    let body: str = "<scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">
+<specVersion><major>1</major><minor>0</minor></specVersion>
+<actionList>
+<action><name>GetProtocolInfo</name><argumentList><argument><name>Source</name><direction>out</direction><relatedStateVariable>SourceProtocolInfo</relatedStateVariable></argument><argument><name>Sink</name><direction>out</direction><relatedStateVariable>SinkProtocolInfo</relatedStateVariable></argument></argumentList></action>
+<action><name>GetCurrentConnectionIDs</name><argumentList><argument><name>ConnectionIDs</name><direction>out</direction><relatedStateVariable>CurrentConnectionIDs</relatedStateVariable></argument></argumentList></action>
+</actionList>
+<serviceStateTable>
+<stateVariable sendEvents=\"no\"><name>SourceProtocolInfo</name><dataType>string</dataType></stateVariable>
+<stateVariable sendEvents=\"no\"><name>SinkProtocolInfo</name><dataType>string</dataType></stateVariable>
+<stateVariable sendEvents=\"no\"><name>CurrentConnectionIDs</name><dataType>string</dataType></stateVariable>
+</serviceStateTable>
+</scpd>"
+    std.text.concat(XML_DECL, body)
+}
+
+pub fn soap_body(service_type: str, envelope_name: str, inner: str) -> str {
+    let head: str = "${XML_DECL}<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:${envelope_name} xmlns:u=\"${service_type}\">"
+    let tail: str = "</u:${envelope_name}></s:Body></s:Envelope>"
+    "${head}${inner}${tail}"
+}
+
+pub fn action_response(service_type: str, action: str, inner: str) -> str {
+    soap_body(service_type, "${action}Response", inner)
+}
+
+pub fn soap_fault_xml(code: u16, desc: str) -> str {
+    "${XML_DECL}<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\"><errorCode>${code}</errorCode><errorDescription>${xml_escape(desc)}</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+}
+
+pub fn container_xml(id: str, parent_id: str, title: str, child_count: Option<u64>) -> str {
+    let cc: str = match child_count {
+        .Some(n) => " childCount=\"${n}\"",
+        .None => "",
+    }
+    "<container id=\"${xml_escape(id)}\" parentID=\"${xml_escape(parent_id)}\" restricted=\"1\"${cc}><dc:title>${xml_escape(title)}</dc:title><upnp:class>object.container.storageFolder</upnp:class></container>"
+}
+
+pub fn browse_result_inner(didl_inner: str, total: u64, requested: u64) -> str {
+    let didl: str = "${XML_DECL}<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" xmlns:dlna=\"urn:schemas-dlna-org:metadata-1-0/\">${didl_inner}</DIDL-Lite>"
+    let returned: u64 = if requested > 0 { std.num.min(total, requested) } else { total }
+    "<Result>${xml_escape(didl)}</Result><NumberReturned>${returned}</NumberReturned><TotalMatches>${total}</TotalMatches><UpdateID>1</UpdateID>"
+}
+
+pub fn browse_response(didl_inner: str, total: u64, requested: u64) -> str {
+    action_response(CONTENT_DIR, "Browse", browse_result_inner(didl_inner, total, requested))
+}
+
+// ---- browse ----------------------------------------------------------------
+
+fn stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let real: str = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    try { .Some(std.sys.Fs.stat(real)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn rel_slash(base: str, p: str) -> str {
+    if is_windows_host() {
+        let lb: str = ascii_lower(base)
+        let lp: str = ascii_lower(p)
+        if lp == lb { return "" }
+        let prefix: str = std.text.concat(lb, "/")
+        if starts_with_ci(lp.clone(), prefix.clone()) {
+            return p[prefix.len()..p.len()].clone()
+        }
+    }
+    let r: str = to_slash(path_relative(base, p))
+    if r == "." { "" } else { r }
+}
+
+fn root_info_for(roots: Vec<Root>, abs: str) -> Option<Root> {
+    let lower: str = ascii_lower(abs)
+    for i in 0..roots.len() {
+        let rp: str = ascii_lower(roots[i].path.clone())
+        if lower == rp || starts_with_ci(lower.clone(), std.text.concat(rp.clone(), "/")) {
+            return .Some(Root { id: roots[i].id.clone(), path: roots[i].path.clone(), name: roots[i].name.clone() })
+        }
+    }
+    .None
+}
+
+fn parent_id_for(roots: Vec<Root>, abs: str) -> str {
+    let parent: str = path_parent(abs.clone()) ?? ""
+    let info: Root = match root_info_for(roots, abs) {
+        .Some(r) => r,
+        .None => return "0",
+    }
+    let rel: str = rel_slash(info.path.clone(), parent.clone())
+    if rel.len() == 0 || rel.starts_with("..") {
+        object_id_for(info.path)
+    } else {
+        object_id_for(parent)
+    }
+}
+
+fn dir_parent_id(info: Root, abs: str) -> str {
+    let parent: str = path_parent(abs.clone()) ?? ""
+    if parent == info.path { return object_id_for(info.path) }
+    let rel: str = rel_slash(info.path.clone(), parent.clone())
+    if rel.len() == 0 { object_id_for(info.path) } else { object_id_for(parent) }
+}
+
+fn utc_date(ts: std.time.Timestamp) -> str {
+    let secs: i64 = std.i64.div_floor(ts.ns, 1000000000)
+    let days: i64 = std.i64.div_floor(secs, 86400)
+    std.time.format_date(std.time.civil_from_days(days))
+}
+
+fn roots_to_didl(roots: Vec<Root>) -> str {
+    let out: str = ""
+    for i in 0..roots.len() {
+        let c: str = container_xml(object_id_for(roots[i].path.clone()), "0", roots[i].name.clone(), .None)
+        out = std.text.concat(out, c)
+    }
+    out
+}
+
+fn item_xml(state: Shared<Mutex<ServerState>>, abs: str, info: Root, rel: str, parent_id: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let st: std.sys.Stat = match stat_opt(abs.clone()) {
+        .Some(s) => s,
+        .None => return "",
+    }
+    let ctx: UpnpCtx = state.with_mutex { s => match s.upnp {
+        .Some(c) => UpnpCtx.dup(c),
+        .None => UpnpCtx.empty(),
+    } }
+    let name: str = basename_or(abs.clone())
+    let kind: Kind = classify(name.clone(), false)
+    let cls: str = if kind is Kind.Video { "object.item.videoItem" }
+        else if kind is Kind.Audio { "object.item.audioItem" }
+        else if kind is Kind.Image { "object.item.imageItem.photo" }
+        else { "object.item" }
+    let res_url: str = "${ctx.base}/api/stream?root=${encode_uri_component(info.id.clone())}&path=${encode_uri_component(rel.clone())}"
+    let res_attrs: str = ""
+    let pn: Option<str> = .None
+    let suppress_pn: bool = false
+    let ext: str = path_ext_lower(name.clone())
+    if kind is Kind.Image {
+        if probe_image_size(abs.clone()) is .Some(dim) {
+            res_attrs = " resolution=\"${dim.0}x${dim.1}\""
+            let prefix: str = if ext == ".png" { "PNG" } else { "JPEG" }
+            if ext == ".jpg" || ext == ".jpeg" || ext == ".png" {
+                if dim.0 <= 1920 && dim.1 <= 1200 {
+                    pn = .Some("${prefix}_LRG")
+                } else {
+                    suppress_pn = true
+                }
+            }
+        }
+    }
+    let protocol_info: str = "http-get:*:${media_type(name.clone())}:${dlna_features_profile(name.clone(), pn, suppress_pn)}"
+    let dur_xml: str = ""
+    let thumb_xml: str = ""
+    if kind is Kind.Image && is_thumb_ext(ext.clone()) {
+        let thumbs_enabled: bool = state.with_mutex { s => s.thumbs.is_enabled() }
+        if thumbs_enabled {
+            let tn_url: str = "${ctx.base}/api/thumb?root=${encode_uri_component(info.id.clone())}&path=${encode_uri_component(rel.clone())}&size=tn"
+            let sm_url: str = "${ctx.base}/api/thumb?root=${encode_uri_component(info.id.clone())}&path=${encode_uri_component(rel.clone())}&size=sm"
+            let res_sm: str = "http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_SM;DLNA.ORG_OP=01;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=00D00000000000000000000000000000"
+            let res_tn: str = "http-get:*:image/jpeg:DLNA.ORG_PN=JPEG_TN;DLNA.ORG_OP=01;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=00D00000000000000000000000000000"
+            thumb_xml = "<upnp:albumArtURI dlna:profileID=\"JPEG_TN\">${xml_escape(tn_url)}</upnp:albumArtURI><res protocolInfo=\"${xml_escape(res_sm)}\">${xml_escape(sm_url)}</res><res protocolInfo=\"${xml_escape(res_tn)}\">${xml_escape(tn_url)}</res>"
+            let th: Thumbs = state.with_mutex { s => s.thumbs.share_handle() }
+            Thumbs.warm(th, abs.clone())
+            Thumbs.release_handle(move th)
+        }
+    }
+    let date: str = utc_date(st.modified)
+    "<item id=\"${xml_escape(object_id_for(abs.clone()))}\" parentID=\"${xml_escape(parent_id)}\" restricted=\"1\"><dc:title>${xml_escape(name.clone())}</dc:title><dc:date>${date}</dc:date><upnp:class>${cls}</upnp:class>${dur_xml}<res protocolInfo=\"${xml_escape(protocol_info)}\" size=\"${st.len}\"${res_attrs}>${xml_escape(res_url)}</res>${thumb_xml}</item>"
+}
+
+fn object_to_didl(state: Shared<Mutex<ServerState>>, lib: Library, object_id: str, flag: str, start_idx: u64, count: u64) -> (str, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let abs: str = match object_id_to_path(object_id) {
+        .Some(a) => a,
+        .None => return ("", 0),
+    }
+    let roots: Vec<Root> = state.with_mutex { s => s.roots.clone() }
+    let info: Root = match root_info_for(roots.clone(), abs.clone()) {
+        .Some(r) => r,
+        .None => return ("", 0),
+    }
+    let st: std.sys.Stat = match stat_opt(abs.clone()) {
+        .Some(s) => s,
+        .None => return ("", 0),
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        let rel: str = rel_slash(info.path.clone(), abs.clone())
+        let item: str = item_xml(state, abs.clone(), info, rel, parent_id_for(roots, abs.clone()))
+        if flag == "BrowseMetadata" { return (item, 1) }
+        return ("", 0)
+    }
+    let parent_id: str = dir_parent_id(info.clone(), abs.clone())
+    if flag == "BrowseMetadata" {
+        let entries: Vec<Entry> = try { lib.list(abs.clone())? } catch {
+            std.sys.IoError { .. } => return ("", 0),
+        }
+        return (container_xml(object_id_for(abs.clone()), parent_id, basename_or(abs.clone()), .Some(entries.len())), 1)
+    }
+    let entries: Vec<Entry> = try { lib.list(abs.clone())? } catch {
+        std.sys.IoError { .. } => return ("", 0),
+    }
+    let names: Vec<str> = Vec.new()
+    for i in 0..entries.len() { names.push(entries[i].name.clone()) }
+    let sorted: Vec<Entry> = state.with_mutex { mut s =>
+        let eff: Effective = s.store.effective(info.path.clone(), abs.clone(), .Some(names))
+        let key: str = eff.pref.key ?? "name"
+        let sdir: str = eff.pref.dir ?? "asc"
+        let work: Vec<Entry> = entries.clone()
+        if key == "duration" {
+            for i in 0..work.len() {
+                let e: Entry = work[i].clone()
+                if !e.is_dir && (e.kind is Kind.Video || e.kind is Kind.Audio) && e.readable && e.duration is .None {
+                    let d: Option<f64> = probe_duration(e.path.clone())
+                    if d is .Some(dv) { work[i].duration = .Some(dv) }
+                }
+            }
+        }
+        if key == "manual" && eff.folder && eff.pref.manual_order is .Some(order) {
+            apply_manual_order(work.clone(), order.view_of())
+        } else if key == "manual" {
+            let none_added: Map<str, i64> = Map.new()
+            sort_entries(work.clone(), "name", sdir.clone(), none_added)
+        } else {
+            let added: Map<str, i64> = eff.pref.added.clone()
+            sort_entries(work.clone(), key.clone(), sdir.clone(), added)
+        }
+    }
+    let total: u64 = sorted.len()
+    let page: Vec<Entry> = if start_idx >= total {
+        Vec.new()
+    } else {
+        let end: u64 = if count > 0 { std.num.min(total, start_idx + count) } else { total }
+        sorted.slice(start_idx, end)
+    }
+    let out: str = ""
+    for i in 0..page.len() {
+        let e: Entry = page[i].clone()
+        if e.is_dir {
+            let c: str = container_xml(object_id_for(e.path.clone()), object_id_for(abs.clone()), e.name.clone(), .None)
+            out = std.text.concat(out, c)
+        } else {
+            let rel: str = rel_slash(info.path.clone(), e.path.clone())
+            let it: str = item_xml(state, e.path.clone(), info.clone(), rel, object_id_for(abs.clone()))
+            out = std.text.concat(out, it)
+        }
+    }
+    (out, total)
+}
+
+pub fn browse_action(state: Shared<Mutex<ServerState>>, lib: Library, body: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let oid_raw: str = soap_field(body.clone(), "ObjectID") ?? ""
+    let object_id: str = if oid_raw.len() == 0 { "0" } else { oid_raw }
+    let flag_raw: str = soap_field(body.clone(), "BrowseFlag") ?? ""
+    let browse_flag: str = if flag_raw.len() == 0 { "BrowseDirectChildren" } else { flag_raw }
+    let start_idx: u64 = parse_leading_u64(soap_field(body.clone(), "StartingIndex") ?? "0")
+    let requested: u64 = parse_leading_u64(soap_field(body.clone(), "RequestedCount") ?? "0")
+    let (didl, total): (str, u64) = if object_id == "0" {
+        let roots: Vec<Root> = state.with_mutex { s => s.roots.clone() }
+        let n: u64 = roots.len()
+        (roots_to_didl(roots), n)
+    } else {
+        object_to_didl(state, lib, object_id, browse_flag, start_idx, requested)
+    }
+    browse_response(didl, total, requested)
+}
+
+// ---- SSDP ------------------------------------------------------------------
+
+pub fn lan_ip() -> str needs { std.sys.Net } {
+    let addrs: Vec<std.sys.Ipv4Addr> = try { std.sys.Net.local_addrs()? } catch {
+        std.sys.IoError { .. } => return "127.0.0.1",
+    }
+    for i in 0..addrs.len() {
+        let bits: u32 = addrs[i].bits()
+        if (bits >> 24) != 127 { return addrs[i].text() }
+    }
+    "127.0.0.1"
+}
+
+/// Stable, JS-distinct UDN: sha1 of "openshelf-blood:" + hostname, shaped like
+/// the JS one (`uuid:openshelf-...`) so both servers can coexist on one LAN.
+pub fn stable_udn(hostname: str) -> str {
+    let host: str = if hostname.len() > 0 { hostname } else { "standalone" }
+    let seed: str = "openshelf-blood:${host}"
+    let digest: [u8; 20] = std.crypto.sha1(std.bytes.of_str(seed))
+    let hex: str = std.enc.hex_str(digest)
+    "uuid:openshelf-blood-${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"
+}
+
+pub fn server_header() -> str {
+    let plat: str = if is_windows_host() { "win32" } else { "linux" }
+    "${plat}/1.0 UPnP/1.1 OpenShelf/0.1"
+}
+
+pub fn parse_peers(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bytes: [u8] = raw
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' {
+            if cur.len() > 0 {
+                out.push(std.bytes.Bytes.into_str_lossy(move cur))
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(c)
+        }
+    }
+    if cur.len() > 0 { out.push(std.bytes.Bytes.into_str_lossy(move cur)) }
+    out
+}
+
+struct SsdpArg {
+    fd: std.os.Fd,
+    ctx: UpnpCtx,
+    peers: Vec<str>,
+    debug: bool,
+}
+
+fn upnp_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+fn announce(fd: std.os.Fd, ctx: UpnpCtx, peers: Vec<str>, nts: str) needs { std.sys.Net } {
+    let msg: str = announce_text(nts, ctx.udn, ctx.base, ctx.server)
+    let bytes: Vec<u8> = std.bytes.of_str(msg)
+    let mc: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse("${SSDP_ADDR}:${SSDP_PORT}")?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    if mc is .Some(a) {
+        let _ = try { std.sys.Net.send_to(fd, a, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let bc: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse("255.255.255.255:${SSDP_PORT}")?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    if bc is .Some(a) {
+        let _ = try { std.sys.Net.send_to(fd, a, bytes)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    for i in 0..peers.len() {
+        let pa: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse("${peers[i]}:${SSDP_PORT}")?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if pa is .Some(a) {
+            let _ = try { std.sys.Net.send_to(fd, a, bytes)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+fn ssdp_loop(move a: SsdpArg) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let SsdpArg { fd, ctx, peers, debug } = move a
+    let _ = debug
+    defer std.sys.Net.close_quiet(move fd)
+    announce(fd, UpnpCtx.dup(ctx), peers.clone(), "ssdp:alive")
+    let last_announce: u64 = upnp_now_ms()
+    while true {
+        let avail: u64 = try { std.sys.Net.readable(fd)? } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if avail > 0 {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+            let got: Option<std.sys.DatagramInfo> = try { .Some(std.sys.Net.recv_from(fd, mut buf, 8192)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if got is .Some(info) {
+                let text: str = std.text.from_utf8_lossy(buf.view_of())
+                if parse_msearch(text) is .Some(st) {
+                    if ssdp_should_answer(st.clone(), ctx.udn.clone()) {
+                        let date: str = http.format_date(std.time.Timestamp { ns: std.sys.Clock.now().to_i64() })
+                        let reply: str = ssdp_reply_text(st, ctx.udn.clone(), ctx.base.clone(), date, ctx.server.clone())
+                        let _ = try { std.sys.Net.send_to(fd, info.addr, std.bytes.of_str(reply))?; 0u64 } catch {
+                            std.sys.IoError { .. } => 0u64,
+                        }
+                    }
+                }
+            }
+        } else {
+            std.time.sleep(std.time.millis(50))
+        }
+        let now: u64 = upnp_now_ms()
+        if now >= last_announce && now - last_announce >= 60000 {
+            announce(fd, UpnpCtx.dup(ctx), peers.clone(), "ssdp:alive")
+            last_announce = now
+        }
+    }
+}
+
+pub fn setup_upnp(port: u16, hostname: str, peers_raw: str, debug: bool) -> Option<UpnpSetup> needs { std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Stdio } {
+    let lan: str = lan_ip()
+    let udn: str = stable_udn(hostname)
+    let base: str = "http://${lan}:${port}"
+    let server: str = server_header()
+    let ctx: UpnpCtx = UpnpCtx { base, udn, lan: lan.clone(), server }
+    let _ = std.sys.Stdio.write_out("[upnp] advertising OpenShelf Blood as MediaServer at ${ctx.base} (UDN ${ctx.udn})\n") ?? ()
+    let fd: std.os.Fd = try { std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let _ = try { std.sys.Net.set_broadcast(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let lan_addr: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(lan.clone()) ?? std.sys.Ipv4Addr.LOCALHOST
+    let bound: bool = try { std.sys.Net.bind(fd, std.sys.SocketAddr.v4(lan_addr, SSDP_PORT))?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if bound {
+        let group: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(SSDP_ADDR) ?? std.sys.Ipv4Addr.LOCALHOST
+        let _ = try { std.sys.Net.join_multicast_v4(fd, group, lan_addr)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        let _ = std.sys.Stdio.write_out("[upnp] cannot bind ${SSDP_PORT} on ${lan}; discovery relies on NOTIFY alive announcements (sent every 60s)\n") ?? ()
+        let ok: bool = try { std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(0))?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    let peers: Vec<str> = parse_peers(peers_raw)
+    let arg: SsdpArg = SsdpArg { fd, ctx: UpnpCtx.dup(ctx), peers, debug }
+    match std.sys.Thread.spawn(arg, { move a => ssdp_loop(move a) }) {
+        .Ok(h) => .Some(UpnpSetup { ctx, handle: h }),
+        .Err(err) => {
+            let SsdpArg { fd: bad_fd, ctx: bad_ctx, peers: bad_peers, debug: bad_debug } = move err.arg
+            let _ = bad_ctx
+            let _ = bad_peers
+            let _ = bad_debug
+            std.sys.Net.close_quiet(move bad_fd)
+            .None
+        },
+    }
+}
+
+// ---- HTTP surface (/upnp/*) ------------------------------------------------
+
+fn send_raw_status(fd: std.os.Fd, code: u16, extra: str) needs { std.sys.Net } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(code.to_u64())
+    out.push_str(" ")
+    out.push_str(status_text(code))
+    out.push_str("\r\nContent-Length: 0\r\nConnection: close\r\n")
+    out.push_str(extra)
+    out.push_str("\r\n")
+    let _ = send_all(fd, out.view_of())
+}
+
+fn send_xml(fd: std.os.Fd, xml: str, head_only: bool) needs { std.sys.Net } {
+    let _ = send_response(fd, 200, "text/xml; charset=\"utf-8\"", "", std.bytes.of_str(xml), head_only)
+}
+
+fn handle_control(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library, r: Req, service_type: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let body: str = r.body.clone()
+    let soap_action: str = (r.soapaction ?? "").replace("\"", "")
+    let action: str = try { soap_action[soap_action.find("#")? + 1..soap_action.len()].clone() } catch {
+        std.NotFound { .. } => "",
+    }
+    let empty_label: str = if action.len() == 0 { "(empty)" } else { action.clone() }
+    let result: Result<str, (u16, str)> = if service_type == CONTENT_DIR {
+        if action == "Browse" { .Ok(browse_action(state, lib, body)) }
+        else if action == "GetSearchCapabilities" { .Ok(action_response(CONTENT_DIR, "GetSearchCapabilities", "<SearchCaps></SearchCaps>")) }
+        else if action == "GetSortCapabilities" { .Ok(action_response(CONTENT_DIR, "GetSortCapabilities", "<SortCaps></SortCaps>")) }
+        else if action == "GetSystemUpdateID" { .Ok(action_response(CONTENT_DIR, "GetSystemUpdateID", "<Id>1</Id>")) }
+        else if action == "GetServiceDescription" { .Ok(soap_body(CONTENT_DIR, "GetServiceDescriptionResponse", cds_scpd_xml())) }
+        else { .Err((401, "Invalid Action: ${empty_label}")) }
+    } else {
+        if action == "GetProtocolInfo" { .Ok(action_response(CONN_MGR, "GetProtocolInfo", "<Source>http-get:*:*:*</Source><Sink></Sink>")) }
+        else if action == "GetCurrentConnectionIDs" { .Ok(action_response(CONN_MGR, "GetCurrentConnectionIDs", "<ConnectionIDs></ConnectionIDs>")) }
+        else { .Err((401, "Invalid Action: ${empty_label}")) }
+    }
+    match result {
+        .Ok(xml) => {
+            let _ = send_response(fd, 200, "text/xml; charset=\"utf-8\"", "", std.bytes.of_str(xml), r.method == "HEAD")
+        },
+        .Err(fault) => {
+            let xml: str = soap_fault_xml(fault.0, fault.1)
+            let _ = send_response(fd, 500, "text/xml; charset=\"utf-8\"", "", std.bytes.of_str(xml), r.method == "HEAD")
+        },
+    }
+}
+
+fn handle_upnp(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library, r: Req) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let ctx: UpnpCtx = state.with_mutex { s => match s.upnp {
+        .Some(c) => UpnpCtx.dup(c),
+        .None => UpnpCtx.empty(),
+    } }
+    let head_only: bool = r.method == "HEAD"
+    if r.path == "/upnp/device.xml" {
+        send_xml(fd, device_xml(ctx.udn), head_only)
+        return
+    }
+    if r.path == "/upnp/scpd.xml" {
+        send_xml(fd, cds_scpd_xml(), head_only)
+        return
+    }
+    if r.path == "/upnp/cm_scpd.xml" {
+        send_xml(fd, cm_scpd_xml(), head_only)
+        return
+    }
+    if r.path == "/upnp/control" {
+        if r.method != "POST" {
+            send_raw_status(fd, 405, "")
+            return
+        }
+        handle_control(fd, state, lib, r, CONTENT_DIR)
+        return
+    }
+    if r.path == "/upnp/cm_control" {
+        if r.method != "POST" {
+            send_raw_status(fd, 405, "")
+            return
+        }
+        handle_control(fd, state, lib, r, CONN_MGR)
+        return
+    }
+    if r.path == "/upnp/event" {
+        if r.method == "SUBSCRIBE" || r.method == "UNSUBSCRIBE" {
+            let sid: str = try {
+                let u: std.Uuid = std.Uuid.v4()?
+                std.text.concat("uuid:", std.Uuid.text(u))
+            } catch {
+                std.os.Errno { .. } => "uuid:00000000-0000-4000-8000-000000000000",
+            }
+            let extra: str = "SID: ${sid}\r\nTIMEOUT: Second-1800\r\nSERVER: ${ctx.server}\r\n"
+            send_raw_status(fd, 200, extra)
+            return
+        }
+        send_raw_status(fd, 405, "")
+        return
+    }
+    let _ = send_json(fd, 404, error_json("NOT_FOUND", "No such route"), head_only)
+}
+
+// ---- tests -----------------------------------------------------------------
+
+test "msearch parsing reads ST case-insensitively and defaults to the device type" {
+    let req: str = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 3\r\nST: urn:schemas-upnp-org:service:ContentDirectory:1\r\n\r\n"
+    assert parse_msearch(req) == .Some("urn:schemas-upnp-org:service:ContentDirectory:1")
+    let lower: str = "M-SEARCH * HTTP/1.1\r\nst:  ssdp:all  \r\n\r\n"
+    assert parse_msearch(lower) == .Some("ssdp:all")
+    let no_st: str = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n\r\n"
+    assert parse_msearch(no_st) == .Some(DEVICE_TYPE)
+    let empty_st: str = "M-SEARCH * HTTP/1.1\r\nST:\r\n\r\n"
+    assert parse_msearch(empty_st) == .Some(DEVICE_TYPE)
+    assert parse_msearch("NOTIFY * HTTP/1.1\r\nNT: x\r\n\r\n") is .None
+    assert parse_msearch("") is .None
+}
+
+test "ssdp answers every JS search target and builds the matching USN" {
+    let udn: str = "uuid:openshelf-blood-12345678-1234-1234-1234-123456789012"
+    assert ssdp_should_answer("ssdp:all", udn)
+    assert ssdp_should_answer("upnp:rootdevice", udn)
+    assert ssdp_should_answer(DEVICE_TYPE, udn)
+    assert ssdp_should_answer(CONTENT_DIR, udn)
+    assert ssdp_should_answer(CONN_MGR, udn)
+    assert ssdp_should_answer(udn.clone(), udn)
+    assert !ssdp_should_answer("urn:schemas-upnp-org:device:MediaRenderer:1", udn)
+    assert ssdp_usn(CONTENT_DIR, udn) == "${udn}::${CONTENT_DIR}"
+    assert ssdp_usn(CONN_MGR, udn) == "${udn}::${CONN_MGR}"
+    assert ssdp_usn("ssdp:all", udn) == "${udn}::${DEVICE_TYPE}"
+    assert ssdp_usn("upnp:rootdevice", udn) == "${udn}::${DEVICE_TYPE}"
+    assert ssdp_usn(udn.clone(), udn) == "${udn}::${DEVICE_TYPE}"
+}
+
+test "ssdp reply and announce text carry the JS headers" {
+    let udn: str = "uuid:openshelf-blood-12345678-1234-1234-1234-123456789012"
+    let date: str = "Sun, 27 Dec 2026 18:00:00 GMT"
+    let reply: str = ssdp_reply_text("ssdp:all", udn, "http://192.168.0.11:8095", date, "win32/1.0 UPnP/1.1 OpenShelf/0.1")
+    assert reply.starts_with("HTTP/1.1 200 OK\r\n")
+    assert reply.contains("\r\nCACHE-CONTROL: max-age=1800\r\n")
+    assert reply.contains("\r\nDATE: ${date}\r\n")
+    assert reply.contains("\r\nEXT:\r\n")
+    assert reply.contains("\r\nLOCATION: http://192.168.0.11:8095/upnp/device.xml\r\n")
+    assert reply.contains("\r\nSERVER: win32/1.0 UPnP/1.1 OpenShelf/0.1\r\n")
+    assert reply.contains("\r\nST: ssdp:all\r\n")
+    assert reply.contains("\r\nUSN: ${udn}::${DEVICE_TYPE}\r\n")
+    assert reply.contains("\r\nBOOTID.UPNP.ORG: 1\r\n\r\n")
+    assert reply.ends_with("\r\n\r\n")
+    let svc: str = ssdp_reply_text(CONTENT_DIR, udn, "http://192.168.0.11:8095", date, "s")
+    assert svc.contains("\r\nST: ${CONTENT_DIR}\r\n")
+    assert svc.contains("\r\nUSN: ${udn}::${CONTENT_DIR}\r\n")
+    let notify: str = announce_text("ssdp:alive", udn, "http://192.168.0.11:8095", "s")
+    assert notify.starts_with("NOTIFY * HTTP/1.1\r\n")
+    assert notify.contains("\r\nHOST: 239.255.255.250:1900\r\n")
+    assert notify.contains("\r\nNT: ${DEVICE_TYPE}\r\n")
+    assert notify.contains("\r\nNTS: ssdp:alive\r\n")
+    assert notify.contains("\r\nUSN: ${udn}::${DEVICE_TYPE}\r\n")
+    assert notify.ends_with("\r\n\r\n")
+}
+
+test "soap field extraction is namespace tolerant and url-decodes" {
+    let body: str = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><u:Browse xmlns:u=\"urn:schemas-upnp-org:service:ContentDirectory:1\"><ObjectID>0</ObjectID><BrowseFlag>BrowseDirectChildren</BrowseFlag><Filter>*</Filter><StartingIndex>5</StartingIndex><RequestedCount>10</RequestedCount><SortCriteria></SortCriteria></u:Browse></s:Body></s:Envelope>"
+    assert soap_field(body, "ObjectID") == .Some("0")
+    assert soap_field(body, "BrowseFlag") == .Some("BrowseDirectChildren")
+    assert soap_field(body, "StartingIndex") == .Some("5")
+    assert soap_field(body, "RequestedCount") == .Some("10")
+    assert soap_field(body, "SortCriteria") == .Some("")
+    assert soap_field(body, "Missing") is .None
+    let prefixed: str = "<u:ObjectID>abc%20def</u:ObjectID>"
+    assert soap_field(prefixed, "ObjectID") == .Some("abc def")
+    let bad_pct: str = "<ObjectID>100%zz</ObjectID>"
+    assert soap_field(bad_pct, "ObjectID") == .Some("100%zz")
+    let spaced: str = "<ObjectID>\n  C:/Media/Movies  \n</ObjectID>"
+    assert soap_field(spaced, "ObjectID") == .Some("C:/Media/Movies")
+}
+
+test "xml escaping, duration formatting and object ids match the JS" {
+    assert xml_escape("a&b<c>d\"e'f") == "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+    assert fmt_duration(0.0) == "0:00:00"
+    assert fmt_duration(59.4) == "0:00:59"
+    assert fmt_duration(59.5) == "0:01:00"
+    assert fmt_duration(3661.0) == "1:01:01"
+    assert fmt_duration(360000.0) == "100:00:00"
+    let id: str = object_id_for("C:/Media/Movies/a b.mp4")
+    assert !id.contains("=")
+    assert !id.contains("+")
+    assert !id.contains("/")
+    assert object_id_to_path(id) == .Some("C:/Media/Movies/a b.mp4")
+    assert object_id_to_path("!!!") is .None
+}
+
+test "leading integer parsing mirrors parseInt for indices" {
+    assert parse_leading_u64("0") == 0
+    assert parse_leading_u64("12") == 12
+    assert parse_leading_u64(" 7abc") == 7
+    assert parse_leading_u64("abc") == 0
+    assert parse_leading_u64("") == 0
+    assert parse_leading_u64("-3") == 0
+}
+
+test "device, scpd and soap documents match the JS shapes" {
+    let udn: str = "uuid:openshelf-blood-12345678-1234-1234-1234-123456789012"
+    let dev: str = device_xml(udn)
+    assert dev.starts_with(XML_DECL)
+    assert dev.contains("<deviceType>${DEVICE_TYPE}</deviceType>")
+    assert dev.contains("<UDN>${udn}</UDN>")
+    assert dev.contains("<friendlyName>OpenShelf Blood</friendlyName>")
+    assert dev.contains("<serviceType>${CONTENT_DIR}</serviceType>")
+    assert dev.contains("<serviceType>${CONN_MGR}</serviceType>")
+    assert dev.contains("<SCPDURL>/upnp/scpd.xml</SCPDURL>")
+    assert dev.contains("<controlURL>/upnp/control</controlURL>")
+    assert dev.contains("<controlURL>/upnp/cm_control</controlURL>")
+    assert dev.contains("<eventSubURL>/upnp/event</eventSubURL>")
+    assert dev.contains("<presentationURL>/</presentationURL>")
+    let cds: str = cds_scpd_xml()
+    assert cds.starts_with(XML_DECL)
+    assert cds.contains("<name>Browse</name>")
+    assert cds.contains("<name>GetSearchCapabilities</name>")
+    assert cds.contains("<name>GetSortCapabilities</name>")
+    assert cds.contains("<name>GetSystemUpdateID</name>")
+    assert cds.contains("<name>GetServiceDescription</name>")
+    let cm: str = cm_scpd_xml()
+    assert cm.contains("<name>GetProtocolInfo</name>")
+    assert cm.contains("<name>GetCurrentConnectionIDs</name>")
+    let resp: str = action_response(CONTENT_DIR, "GetSystemUpdateID", "<Id>1</Id>")
+    assert resp.starts_with(XML_DECL)
+    assert resp.contains("<u:GetSystemUpdateIDResponse xmlns:u=\"${CONTENT_DIR}\"><Id>1</Id></u:GetSystemUpdateIDResponse>")
+    let fault: str = soap_fault_xml(401, "Invalid Action: (empty)")
+    assert fault.contains("<errorCode>401</errorCode>")
+    assert fault.contains("<errorDescription>Invalid Action: (empty)</errorDescription>")
+    let cont: str = container_xml("id1", "0", "A & B", .Some(3))
+    assert cont.contains("childCount=\"3\"")
+    assert cont.contains("<dc:title>A &amp; B</dc:title>")
+    assert !container_xml("id1", "0", "X", .None).contains("childCount")
+}
+
+test "browse result wraps didl, escapes it and clamps NumberReturned" {
+    let inner: str = container_xml("id1", "0", "Movies", .None)
+    let xml: str = browse_response(inner, 5, 2)
+    assert xml.contains("<u:BrowseResponse xmlns:u=\"${CONTENT_DIR}\">")
+    assert xml.contains("<NumberReturned>2</NumberReturned>")
+    assert xml.contains("<TotalMatches>5</TotalMatches>")
+    assert xml.contains("<UpdateID>1</UpdateID>")
+    assert xml.contains("&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot;")
+    assert xml.contains("&lt;container id=&quot;id1&quot;")
+    let all: str = browse_response(inner, 5, 0)
+    assert all.contains("<NumberReturned>5</NumberReturned>")
+    let over: str = browse_response(inner, 5, 99)
+    assert over.contains("<NumberReturned>5</NumberReturned>")
+}
+
+test "peers parse on whitespace and commas" {
+    let p: Vec<str> = parse_peers("192.168.0.16 192.168.0.20, 192.168.0.21\n")
+    assert p.len() == 3
+    assert p[0] == "192.168.0.16"
+    assert p[1] == "192.168.0.20"
+    assert p[2] == "192.168.0.21"
+    assert parse_peers("   ").len() == 0
+}
+
+test "udn is stable, prefixed and distinct from the JS seed" {
+    let a: str = stable_udn("DESKTOP-ABC")
+    let b: str = stable_udn("DESKTOP-ABC")
+    let c: str = stable_udn("OTHER")
+    assert a == b
+    assert a != c
+    assert a.starts_with("uuid:openshelf-blood-")
+    assert a.len() == "uuid:openshelf-blood-".len() + 36
+    let fallback: str = stable_udn("")
+    assert fallback.starts_with("uuid:openshelf-blood-")
+    let js_seed: [u8; 20] = std.crypto.sha1(std.bytes.of_str("openshelf:DESKTOP-ABC"))
+    let js_hex: str = std.enc.hex_str(js_seed)
+    let js_udn: str = "uuid:openshelf-${js_hex[0..8]}-${js_hex[8..12]}-${js_hex[12..16]}-${js_hex[16..20]}-${js_hex[20..32]}"
+    assert a != js_udn
+}

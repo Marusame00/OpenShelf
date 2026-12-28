@@ -5,6 +5,8 @@ pub struct ServerState {
     pub public_dir: str,
     pub cache_ttl_ms: u64,
     pub store: SortStore,
+    pub upnp: Option<UpnpCtx>,
+    pub thumbs: Thumbs,
 }
 
 pub struct ConnArg {
@@ -19,6 +21,7 @@ struct Req {
     query: str,
     range: Option<str>,
     if_range: Option<str>,
+    soapaction: Option<str>,
     content_length: u64,
     body: str,
 }
@@ -71,6 +74,7 @@ fn read_request(fd: std.os.Fd) -> Option<Req> needs { std.sys.Net } {
     }
     let range: Option<str> = .None
     let if_range: Option<str> = .None
+    let soapaction: Option<str> = .None
     let content_length: u64 = 0
     let hi: u64 = 1
     while hi < lines.len() {
@@ -86,6 +90,8 @@ fn read_request(fd: std.os.Fd) -> Option<Req> needs { std.sys.Net } {
                     range = .Some(value.clone())
                 } else if name == "if-range" {
                     if_range = .Some(value.clone())
+                } else if name == "soapaction" {
+                    soapaction = .Some(value.clone())
                 } else if name == "content-length" {
                     content_length = parse_u64_or(value, 0)
                 }
@@ -109,7 +115,7 @@ fn read_request(fd: std.os.Fd) -> Option<Req> needs { std.sys.Net } {
         let take: u64 = std.num.min(avail, content_length)
         body = std.text.from_utf8_lossy(buf.view_of()[body_start..body_start + take])
     }
-    .Some(Req { method, path, query, range, if_range, content_length, body })
+    .Some(Req { method, path, query, range, if_range, soapaction, content_length, body })
 }
 
 fn status_text(code: u16) -> str {
@@ -851,7 +857,134 @@ fn serve_default(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, r: Req) needs
     let _ = send_json(fd, 405, error_json("METHOD", "Use GET or PUT"), head_only)
 }
 
-fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn thumbs_stats_json(st: ThumbStats) -> str {
+    let w = jw_new()
+    w.begin_obj()
+    w.key("enabled")
+    w.bool_val(st.enabled)
+    w.key("maxMb")
+    w.u64_val(st.max_mb)
+    w.key("bytes")
+    w.u64_val(st.bytes)
+    w.key("files")
+    w.u64_val(st.files)
+    w.end_obj()
+    w.finish()
+}
+
+fn serve_thumbs(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, r: Req) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let head_only: bool = r.method == "HEAD"
+    if r.method == "PUT" {
+        let enabled_opt: Option<bool> = .None
+        let max_opt: Option<u64> = .None
+        let trimmed: str = r.body.trim()
+        if trimmed.len() > 0 {
+            let c: std.json.Cursor = std.json.Cursor.new(r.body)
+            let ok: bool = try {
+                if c.kind()? is .Object {
+                    if c.opt_bool("enabled")? is .Some(en) { enabled_opt = .Some(en) }
+                    if c.opt_f64("maxMb")? is .Some(mb) {
+                        if mb >= 10.0 && mb <= 100000.0 {
+                            max_opt = .Some((mb + 0.5).to_u64())
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !ok {
+                let _ = send_json(fd, 400, error_json("BAD_JSON", "Invalid JSON"), head_only)
+                return
+            }
+        }
+        let saved: bool = state.with_mutex { mut st =>
+            let en: bool = match enabled_opt {
+                .Some(v) => v,
+                .None => st.store.thumbs_enabled,
+            }
+            let mb: u64 = match max_opt {
+                .Some(v) => v,
+                .None => st.store.thumbs_max_mb,
+            }
+            try { st.store.set_settings(en, mb)?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        if !saved {
+            let _ = send_json(fd, 500, error_json("EIO", "Cannot save settings"), head_only)
+            return
+        }
+        let th: Thumbs = state.with_mutex { s => s.thumbs.share_handle() }
+        Thumbs.configure(th, enabled_opt, max_opt)
+        let stats: ThumbStats = Thumbs.stats(th)
+        Thumbs.release_handle(move th)
+        let _ = send_json(fd, 200, thumbs_stats_json(stats), head_only)
+        return
+    }
+    if r.method == "DELETE" {
+        let th: Thumbs = state.with_mutex { s => s.thumbs.share_handle() }
+        Thumbs.clear(th)
+        let stats: ThumbStats = Thumbs.stats(th)
+        Thumbs.release_handle(move th)
+        let _ = send_json(fd, 200, thumbs_stats_json(stats), head_only)
+        return
+    }
+    if r.method != "GET" {
+        let _ = send_json(fd, 405, error_json("METHOD", "Use GET, PUT or DELETE"), head_only)
+        return
+    }
+    let th: Thumbs = state.with_mutex { s => s.thumbs.share_handle() }
+    let stats: ThumbStats = Thumbs.stats(th)
+    Thumbs.release_handle(move th)
+    let _ = send_json(fd, 200, thumbs_stats_json(stats), head_only)
+}
+
+fn serve_thumb(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, r: Req) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let head_only: bool = r.method == "HEAD"
+    let root_id: str = qparam(r.query, "root")
+    let root: Option<Root> = find_root(state, root_id)
+    if root is .None {
+        let _ = send_json(fd, 400, error_json("UNKNOWN_ROOT", "Unknown root"), head_only)
+        return
+    }
+    let root_obj: Root = match root {
+        .Some(rt) => rt,
+        .None => Root { id: "", path: "", name: "" },
+    }
+    let rel_in: str = qparam(r.query, "path")
+    let abs: str = match resolve_within(root_obj.path.clone(), rel_in) {
+        .Ok(a) => a,
+        .Err(_) => {
+            let _ = send_json(fd, 403, error_json("EACCES", "Path escapes root"), head_only)
+            return
+        },
+    }
+    let size: str = if qparam(r.query, "size") == "sm" { "sm" } else { "tn" }
+    let th: Thumbs = state.with_mutex { s => s.thumbs.share_handle() }
+    let file: Option<str> = Thumbs.get(th, abs.clone(), size.clone())
+    Thumbs.release_handle(move th)
+    let path: str = match file {
+        .Some(p) => p,
+        .None => {
+            let _ = send_json(fd, 404, error_json("NO_THUMB", "No thumbnail available"), head_only)
+            return
+        },
+    }
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = send_json(fd, 404, error_json("ENOENT", "File not found"), head_only)
+            return
+        },
+    }
+    let profile: str = if size == "sm" { "JPEG_SM" } else { "JPEG_TN" }
+    let extra: str = "Cache-Control: max-age=86400\r\ntransferMode.dlna.org: Interactive\r\ncontentFeatures.dlna.org: DLNA.ORG_PN=${profile};DLNA.ORG_OP=00;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=00D00000000000000000000000000000\r\n"
+    let _ = send_response(fd, 200, "image/jpeg", extra, data, head_only)
+}
+
+fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random } {
     let req: Option<Req> = read_request(fd)
     let .Some(r) = req else {
         let _ = send_json(fd, 400, error_json("BAD_REQUEST", "Malformed request"), false)
@@ -910,21 +1043,37 @@ fn handle_request(fd: std.os.Fd, state: Shared<Mutex<ServerState>>, lib: Library
         }
         return
     }
-    if r.path == "/api/thumbs" && r.method == "GET" {
-        let _ = send_json(fd, 200, "{\"enabled\":false,\"maxMb\":300,\"bytes\":0,\"files\":0}", head_only)
+    if r.path == "/api/thumbs" {
+        serve_thumbs(fd, state, r)
         return
     }
     if r.path == "/api/thumb" {
-        let _ = send_json(fd, 404, error_json("NO_THUMB", "No thumbnail available"), head_only)
+        serve_thumb(fd, state, r)
+        return
+    }
+    if r.path.starts_with("/upnp/") {
+        handle_upnp(fd, state, lib, r)
         return
     }
     let _ = send_json(fd, 404, error_json("NOT_FOUND", "No such route"), head_only)
 }
 
-pub fn handle_conn(move arg: ConnArg) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn release_state(move state: Shared<Mutex<ServerState>>) {
+    Shared.release_mutex_with(move state) { move v =>
+        let ServerState { roots, public_dir, cache_ttl_ms, store, upnp, thumbs } = move v
+        let _ = roots
+        let _ = public_dir
+        let _ = cache_ttl_ms
+        let _ = store
+        let _ = upnp
+        Thumbs.release_handle(move thumbs)
+    }
+}
+
+pub fn handle_conn(move arg: ConnArg) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Random } {
     let ConnArg { fd, state, lib } = move arg
     handle_request(fd, state, lib)
     std.sys.Net.close_quiet(move fd)
     Library.release_handle(move lib)
-    Shared.release_mutex(move state)
+    release_state(move state)
 }

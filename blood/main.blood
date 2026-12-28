@@ -47,7 +47,7 @@ fn resolve_public_dir(cwd: str) -> str needs { std.sys.Fs, std.sys.Process } {
     c1
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Threads } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Threads, std.sys.Random } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let argv: Vec<str> = std.os.args()
         let cwd: str = std.sys.Fs.resolve(".")?
@@ -65,12 +65,39 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
         let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 })?
         let _ = std.sys.Stdio.write_out("OpenShelf (Blood) listening on http://${cfg.host}:${cfg.port}\n") ?? ()
         let store: SortStore = load(cfg.store_file.clone())
+        let magick: str = std.sys.Env.var("OSHELF_MAGICK") ?? "convert"
+        let thumbs: Thumbs = Thumbs.new(cfg.thumbs_dir.clone(), store.thumbs_enabled, store.thumbs_max_mb, magick)
+        let (upnp_ctx, upnp_thread): (Option<UpnpCtx>, Option<std.sys.Thread<()>>) = if cfg.upnp {
+            let hostname: str = std.sys.Env.var("COMPUTERNAME") ?? std.sys.Env.var("HOSTNAME") ?? ""
+            let peers_raw: str = std.sys.Env.var("OSHELF_PEERS") ?? ""
+            let debug: bool = std.sys.Env.var("OSHELF_DEBUG_SSDP") is .Some(_)
+            match setup_upnp(cfg.port, hostname, peers_raw, debug) {
+                .Some(setup) => {
+                    let UpnpSetup { ctx, handle } = setup
+                    (.Some(ctx), .Some(handle))
+                },
+                .None => (.None, .None),
+            }
+        } else {
+            (.None, .None)
+        }
         let state: Shared<Mutex<ServerState>> = Shared.new_mutex(ServerState {
             roots: cfg.roots,
             public_dir,
             cache_ttl_ms: cfg.cache_ttl_ms,
             store,
+            upnp: upnp_ctx,
+            thumbs: thumbs.share_handle(),
         })
+        let worker_arg: Thumbs = thumbs.share_handle()
+        let worker: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move worker_arg, { move t => thumbs_worker_loop(move t) }) {
+            .Ok(h) => .Some(h),
+            .Err(err) => {
+                Thumbs.release_handle(move err.arg)
+                .None
+            },
+        }
+        Thumbs.release_handle(move thumbs)
         let lib: Library = Library.new(cfg.cache_ttl_ms)
         let handles: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
         while true {
@@ -83,7 +110,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
                 .Err(err) => {
                     let ConnArg { fd: bad_fd, state: bad_state, lib: bad_lib } = move err.arg
                     std.sys.Net.close_quiet(move bad_fd)
-                    Shared.release_mutex(move bad_state)
+                    release_state(move bad_state)
                     Library.release_handle(move bad_lib)
                 },
             }
@@ -98,9 +125,17 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
             }
         }
         Vec.drain_with<std.sys.Thread<()>>(move handles, { move h => { std.sys.Thread.join(move h) } })
+        match move worker {
+            .Some(w) => std.sys.Thread.join(move w),
+            .None => {},
+        }
+        match move upnp_thread {
+            .Some(u) => std.sys.Thread.join(move u),
+            .None => {},
+        }
         std.sys.Net.close_quiet(move listener)
         Library.release_handle(move lib)
-        Shared.release_mutex(move state)
+        release_state(move state)
     }
 }
 

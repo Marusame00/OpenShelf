@@ -128,6 +128,30 @@ pub fn basename_or(abs: str) -> str {
     if name.len() > 0 { name } else { abs.clone() }
 }
 
+fn hex_upper_nibble(v: u8) -> u8 {
+    if v < 10 { '0' + v } else { 'A' + (v - 10) }
+}
+
+/// JavaScript-compatible `encodeURIComponent`: keeps A-Z a-z 0-9 - _ . ! ~ * ' ( )
+/// and percent-encodes every other UTF-8 byte with uppercase hex.
+pub fn encode_uri_component(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 8)
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        let keep: bool = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')'
+        if keep {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble(c >> 4))
+            out.push_byte(hex_upper_nibble(c & 0x0F))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 pub fn join_slash(base: str, child: str) -> str {
     if base.len() == 0 { return child.clone() }
     if base.ends_with("/") { return std.text.concat(base, child) }

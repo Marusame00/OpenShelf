@@ -1,0 +1,592 @@
+/// On-disk JPEG thumbnail cache for DLNA clients (port of src/thumbs.js).
+/// Originals are never modified; thumbnails live in <thumbsDir> keyed by
+/// path + mtime + size + variant, so edits invalidate them automatically.
+namespace openshelf
+
+pub const THUMB_FAIL_TTL_MS: u64 = 600000
+pub const THUMB_FAIL_MAX: u64 = 500
+pub const THUMB_TOUCH_AGE_MS: i64 = 3600000
+
+pub struct ThumbVariant {
+    pub max: u64,
+    pub profile: str,
+}
+
+pub fn thumb_variant(key: str) -> Option<ThumbVariant> {
+    if key == "tn" { return .Some(ThumbVariant { max: 160, profile: "JPEG_TN" }) }
+    if key == "sm" { return .Some(ThumbVariant { max: 640, profile: "JPEG_SM" }) }
+    .None
+}
+
+pub fn is_thumb_ext(ext: str) -> bool {
+    let e: str = ascii_lower(ext)
+    e == ".jpg" || e == ".jpeg" || e == ".png" || e == ".gif" || e == ".bmp"
+}
+
+pub struct ThumbJob {
+    pub abs: str,
+    pub variant: str,
+    pub key: str,
+}
+
+pub struct ThumbsState {
+    pub enabled: bool,
+    pub max_bytes: u64,
+    pub failed: Map<str, u64>,
+    pub queue: Vec<ThumbJob>,
+    pub queued: Set<str>,
+}
+
+pub struct Thumbs {
+    pub dir: str,
+    pub magick: str,
+    pub state: Shared<Mutex<ThumbsState>>,
+    pub convert_lock: Shared<Mutex<u64>>,
+}
+
+pub struct ThumbStats {
+    pub enabled: bool,
+    pub max_mb: u64,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+struct UsageFile {
+    path: str,
+    size: u64,
+    t_ms: i64,
+}
+
+pub fn Thumbs.new(dir: str, enabled: bool, max_mb: u64, magick: str) -> Thumbs {
+    Thumbs {
+        dir: dir.clone(),
+        magick: magick.clone(),
+        state: Shared.new_mutex(ThumbsState {
+            enabled,
+            max_bytes: max_mb * 1048576,
+            failed: Map.new<str, u64>(),
+            queue: Vec.new<ThumbJob>(),
+            queued: Set.new<str>(),
+        }),
+        convert_lock: Shared.new_mutex(0u64),
+    }
+}
+
+pub fn Thumbs.share_handle(t: Thumbs) -> Thumbs {
+    Thumbs {
+        dir: t.dir.clone(),
+        magick: t.magick.clone(),
+        state: t.state.share(),
+        convert_lock: t.convert_lock.share(),
+    }
+}
+
+pub fn Thumbs.release_handle(move t: Thumbs) {
+    let Thumbs { dir, magick, state, convert_lock } = move t
+    let _ = dir
+    let _ = magick
+    Shared.release_mutex(move state)
+    Shared.release_mutex(move convert_lock)
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+pub fn Thumbs.is_enabled(t: Thumbs) -> bool {
+    t.state.with_mutex { st => st.enabled }
+}
+
+fn thumb_key(abs: str, mtime_ms: i64, size: u64, variant: str) -> str {
+    let seed: str = "${abs}|${mtime_ms}|${size}|${variant}"
+    let digest: [u8; 20] = std.crypto.sha1(std.bytes.of_str(seed))
+    std.enc.hex_str(digest)
+}
+
+fn stat_file(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if st.kind is std.sys.FileKind.File { .Some(st) } else { .None }
+}
+
+fn usage(t: Thumbs) -> Vec<UsageFile> needs { std.sys.Fs } {
+    let out: Vec<UsageFile> = Vec.new()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(t.dir)? } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for i in 0..entries.len() {
+        let p: str = path_join(t.dir.clone(), entries[i].name.clone())
+        if stat_file(p.clone()) is .Some(st) {
+            out.push(UsageFile { path: p, size: st.len, t_ms: st.modified.ns / 1000000 })
+        }
+    }
+    out
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Evict the oldest files until usage is at or below 90% of the cap.
+pub fn Thumbs.prune(t: Thumbs) needs { std.sys.Fs } {
+    let files: Vec<UsageFile> = usage(t)
+    let total: u64 = 0
+    for i in 0..files.len() { total += files[i].size }
+    let max_bytes: u64 = t.state.with_mutex { st => st.max_bytes }
+    if total <= max_bytes { return }
+    let target: u64 = (max_bytes.to_f64() * 0.9).to_u64()
+    let sorted: Vec<UsageFile> = sort_usage_by_time(files)
+    for i in 0..sorted.len() {
+        if total <= target { break }
+        remove_quiet(sorted[i].path.clone())
+        total -= sorted[i].size
+    }
+}
+
+fn sort_usage_by_time(files: Vec<UsageFile>) -> Vec<UsageFile> {
+    let v: Vec<UsageFile> = files.clone()
+    let i: u64 = 1
+    while i < v.len() {
+        let cur: UsageFile = UsageFile { path: v[i].path.clone(), size: v[i].size, t_ms: v[i].t_ms }
+        let j: i64 = i.to_i64() - 1
+        while j >= 0 && v[j.to_u64()].t_ms > cur.t_ms {
+            v[(j + 1).to_u64()] = UsageFile { path: v[j.to_u64()].path.clone(), size: v[j.to_u64()].size, t_ms: v[j.to_u64()].t_ms }
+            j -= 1
+        }
+        v[(j + 1).to_u64()] = cur
+        i += 1
+    }
+    v
+}
+
+pub fn Thumbs.clear(t: Thumbs) needs { std.sys.Fs } {
+    let files: Vec<UsageFile> = usage(t)
+    for i in 0..files.len() {
+        remove_quiet(files[i].path.clone())
+    }
+}
+
+pub fn Thumbs.configure(t: Thumbs, enabled: Option<bool>, max_mb: Option<u64>) needs { std.sys.Fs } {
+    let now_enabled: bool = t.state.with_mutex { mut st =>
+        if max_mb is .Some(mb) {
+            if mb >= 10 { st.max_bytes = mb * 1048576 }
+        }
+        if enabled is .Some(e) { st.enabled = e }
+        st.enabled
+    }
+    if !now_enabled {
+        Thumbs.clear(t)
+    } else {
+        Thumbs.prune(t)
+    }
+}
+
+pub fn Thumbs.stats(t: Thumbs) -> ThumbStats needs { std.sys.Fs } {
+    let files: Vec<UsageFile> = usage(t)
+    let bytes: u64 = 0
+    for i in 0..files.len() { bytes += files[i].size }
+    let (enabled, max_bytes): (bool, u64) = t.state.with_mutex { st => (st.enabled, st.max_bytes) }
+    ThumbStats {
+        enabled,
+        max_mb: (max_bytes + 524288) / 1048576,
+        bytes,
+        files: files.len(),
+    }
+}
+
+fn record_failure(t: Thumbs, key: str) needs { std.sys.Clock } {
+    let now: u64 = now_ms()
+    t.state.with_mutex { mut st =>
+        if st.failed.len() >= THUMB_FAIL_MAX { st.failed.clear() }
+        let _ = st.failed.put(key.clone(), now)
+    }
+}
+
+fn is_failed(t: Thumbs, key: str) -> bool needs { std.sys.Clock } {
+    let now: u64 = now_ms()
+    t.state.with_mutex { mut st =>
+        match st.failed.lookup(key) {
+            .Some(bad) => {
+                if now >= bad && now - bad < THUMB_FAIL_TTL_MS {
+                    true
+                } else {
+                    let _ = st.failed.remove(key)
+                    false
+                }
+            },
+            .None => false,
+        }
+    }
+}
+
+fn clear_failure(t: Thumbs, key: str) {
+    let _ = t.state.with_mutex { mut st => st.failed.remove(key) }
+}
+
+fn cached_hit(out: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    match stat_file(out.clone()) {
+        .Some(st) => {
+            if st.len == 0 { return .None }
+            let now: i64 = now_ms().to_i64()
+            let mtime: i64 = st.modified.ns / 1000000
+            if now - mtime > THUMB_TOUCH_AGE_MS {
+                let _ = try { std.sys.Fs.set_times(out.clone(), std.sys.FileTime.Now, std.sys.FileTime.Now)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            .Some(out.clone())
+        },
+        .None => .None,
+    }
+}
+
+/// Return the cached thumbnail path for `abs`, generating it when missing.
+pub fn Thumbs.get(t: Thumbs, abs: str, variant_key: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if !Thumbs.is_enabled(t) { return .None }
+    let variant: ThumbVariant = match thumb_variant(variant_key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !is_thumb_ext(path_ext_lower(abs)) { return .None }
+    let real: str = try { std.sys.Fs.resolve(abs)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let st: std.sys.Stat = match stat_file(real) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let key: str = thumb_key(abs, st.modified.ns / 1000000, st.len, variant_key)
+    let out: str = path_join(t.dir.clone(), "${key}.jpg")
+    if is_failed(t, key.clone()) { return .None }
+    if cached_hit(out.clone()) is .Some(hit) { return .Some(hit) }
+    t.convert_lock.with_mutex { mut _lock =>
+        if cached_hit(out.clone()) is .Some(hit) { return .Some(hit) }
+        convert_and_store(t, abs, out, key, variant.max)
+    }
+}
+
+fn convert_and_store(t: Thumbs, abs: str, out: str, key: str, max: u64) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let made_dir: bool = try { std.sys.Fs.make_dir_all(t.dir.clone())?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !made_dir {
+        record_failure(t, key)
+        return .None
+    }
+    let pid: u32 = std.sys.Process.pid()
+    let tmp: str = "${out}.${pid}.tmp.jpg"
+    let converted: Result<(), str> = convert(t, abs, tmp.clone(), max)
+    match converted {
+        .Ok(_) => {
+            if rename_into(tmp.clone(), out.clone()) {
+                clear_failure(t, key)
+                Thumbs.prune(t)
+                .Some(out.clone())
+            } else {
+                remove_quiet(tmp)
+                record_failure(t, key)
+                .None
+            }
+        },
+        .Err(detail) => {
+            remove_quiet(tmp)
+            record_failure(t, key)
+            let name: str = path_file_name_or(abs.clone(), abs.clone())
+            std.sys.Stdio.eprintln("[thumbs] ${name}: ${detail}")
+            .None
+        },
+    }
+}
+
+fn rename_into(tmp: str, out: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: u64 = 0
+    while true {
+        let renamed: bool = try { std.sys.Fs.rename(tmp.clone(), out.clone())?; true } catch {
+            std.sys.IoError { kind, .. } => {
+                let retryable: bool = kind is std.sys.IoKind.NotPermitted || kind is std.sys.IoKind.Denied || kind is std.sys.IoKind.Exists
+                if !retryable { return false }
+                match stat_file(out.clone()) {
+                    .Some(st) => {
+                        if st.len > 0 {
+                            remove_quiet(tmp.clone())
+                            return true
+                        }
+                    },
+                    .None => {},
+                }
+                if attempt >= 5 { return false }
+                std.time.sleep(std.time.millis((50 * (attempt + 1)).to_i64()))
+                false
+            },
+        }
+        if renamed { return true }
+        attempt += 1
+    }
+    false
+}
+
+fn ps_quote(s: str) -> str {
+    s.replace("'", "''")
+}
+
+fn ps_script(src: str, out: str, max: u64) -> str {
+    let lines: Vec<str> = Vec.new()
+    lines.push(r#"$ErrorActionPreference = 'Stop'"#)
+    lines.push("try {")
+    lines.push("Add-Type -AssemblyName System.Drawing")
+    lines.push("Add-Type -AssemblyName PresentationCore")
+    lines.push(std.text.concat("$$src = '", std.text.concat(ps_quote(src), "'")))
+    lines.push(std.text.concat("$$out = '", std.text.concat(ps_quote(out), "'")))
+    lines.push(r#"$img = $null"#)
+    lines.push(r#"try { $img = [System.Drawing.Image]::FromFile($src) } catch { $img = $null }"#)
+    lines.push(r#"if ($null -eq $img) {"#)
+    lines.push(r#"  $fs = [System.IO.File]::OpenRead($src)"#)
+    lines.push("  try {")
+    lines.push(r#"    $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create($fs, [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad)"#)
+    lines.push(r#"    $conv = New-Object System.Windows.Media.Imaging.FormatConvertedBitmap($dec.Frames[0], [System.Windows.Media.PixelFormats]::Bgra32, $null, 0)"#)
+    lines.push(r#"    $w0 = $conv.PixelWidth; $h0 = $conv.PixelHeight"#)
+    lines.push(r#"    $img = New-Object System.Drawing.Bitmap($w0, $h0, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)"#)
+    lines.push(r#"    $rect = New-Object System.Drawing.Rectangle(0, 0, $w0, $h0)"#)
+    lines.push(r#"    $bd = $img.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)"#)
+    lines.push(r#"    $conv.CopyPixels([System.Windows.Int32Rect]::Empty, $bd.Scan0, $bd.Stride * $h0, $bd.Stride)"#)
+    lines.push(r#"    $img.UnlockBits($bd)"#)
+    lines.push(r#"  } finally { $fs.Dispose() }"#)
+    lines.push("}")
+    lines.push("try {")
+    lines.push(r#"  if ($img.PropertyIdList -contains 0x0112) {"#)
+    lines.push(r#"    $o = $img.GetPropertyItem(0x0112).Value[0]"#)
+    lines.push(r#"    if ($o -eq 3) { $img.RotateFlip([System.Drawing.RotateFlipType]::Rotate180FlipNone) }"#)
+    lines.push(r#"    elseif ($o -eq 6) { $img.RotateFlip([System.Drawing.RotateFlipType]::Rotate90FlipNone) }"#)
+    lines.push(r#"    elseif ($o -eq 8) { $img.RotateFlip([System.Drawing.RotateFlipType]::Rotate270FlipNone) }"#)
+    lines.push("  }")
+    lines.push(std.text.concat(r#"  $m = [double]"#, "${max}"))
+    lines.push(r#"  $s = [Math]::Min(1.0, $m / [Math]::Max($img.Width, $img.Height))"#)
+    lines.push(r#"  $w = [Math]::Max(1, [int]($img.Width * $s))"#)
+    lines.push(r#"  $h = [Math]::Max(1, [int]($img.Height * $s))"#)
+    lines.push(r#"  $bmp = New-Object System.Drawing.Bitmap($w, $h)"#)
+    lines.push(r#"  $g = [System.Drawing.Graphics]::FromImage($bmp)"#)
+    lines.push(r#"  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic"#)
+    lines.push(r#"  $g.Clear([System.Drawing.Color]::White)"#)
+    lines.push(r#"  $g.DrawImage($img, 0, 0, $w, $h)"#)
+    lines.push(r#"  $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Jpeg)"#)
+    lines.push(r#"  $g.Dispose(); $bmp.Dispose()"#)
+    lines.push(r#"} finally { $img.Dispose() }"#)
+    lines.push("} catch {")
+    lines.push(r#"  [Console]::Error.WriteLine($_.Exception.Message)"#)
+    lines.push("  exit 1")
+    lines.push("}")
+    std.text.join(lines, "\n")
+}
+
+pub fn ps_encoded_command(src: str, out: str, max: u64) -> str {
+    let script: str = ps_script(src, out, max)
+    let units: Vec<u16> = std.utf16.utf8_to_utf16(script)
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(units.len() * 2)
+    for i in 0..units.len() {
+        let u: u16 = units[i]
+        bytes.push((u & 0xFF).to_u8())
+        bytes.push((u >> 8).to_u8())
+    }
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+fn ps_error_detail(stderr: str) -> str {
+    let lines: Vec<str> = stderr.split("\n")
+    let last: str = ""
+    for i in 0..lines.len() {
+        let l: str = lines[i].trim()
+        if l.len() > 0 && !l.starts_with("<") { last = l.clone() }
+    }
+    if last.len() == 0 { return "conversion failed" }
+    if last.len() > 200 { return last[0..last.floor_char_boundary(200)].clone() }
+    last
+}
+
+fn convert(t: Thumbs, src: str, out: str, max: u64) -> Result<(), str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = if is_windows_host() {
+        let c: std.sys.Command = std.sys.command("powershell.exe")
+        std.sys.arg(mut c, "-NoProfile")
+        std.sys.arg(mut c, "-NonInteractive")
+        std.sys.arg(mut c, "-EncodedCommand")
+        std.sys.arg(mut c, ps_encoded_command(src, out, max))
+        c
+    } else {
+        let c: std.sys.Command = std.sys.command(t.magick.clone())
+        std.sys.arg(mut c, "-auto-orient")
+        std.sys.arg(mut c, "-thumbnail")
+        std.sys.arg(mut c, "${max}x${max}>")
+        std.sys.arg(mut c, "-background")
+        std.sys.arg(mut c, "white")
+        std.sys.arg(mut c, "-flatten")
+        std.sys.arg(mut c, "${src}[0]")
+        std.sys.arg(mut c, "jpg:${out}")
+        c
+    }
+    std.sys.timeout(mut cmd, 30000000000)
+    try {
+        let _out: std.sys.Output = std.sys.Process.run(cmd)?
+        .Ok(())
+    } catch {
+        std.sys.Nonzero { output } => .Err(ps_error_detail(output.stderr)),
+        std.sys.IoError { .. } => .Err("conversion failed"),
+    }
+}
+
+/// Queue background generation of both variants (used by DLNA Browse).
+pub fn Thumbs.warm(t: Thumbs, abs: str) needs { std.sys.Fs, std.sys.Clock } {
+    if !Thumbs.is_enabled(t) { return }
+    let variants: [str] = ["tn", "sm"]
+    for vi in 0..variants.len() {
+        let variant: str = variants[vi]
+        let real: str = try { std.sys.Fs.resolve(abs.clone())? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let st: std.sys.Stat = match stat_file(real) {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let key: str = thumb_key(abs.clone(), st.modified.ns / 1000000, st.len, variant.clone())
+        let out: str = path_join(t.dir.clone(), "${key}.jpg")
+        if is_failed(t, key.clone()) { continue }
+        if cached_hit(out) is .Some(_) { continue }
+        let _ = t.state.with_mutex { mut s =>
+            if s.queued.contains(key.clone()) { return false }
+            let _ = s.queued.insert(key.clone())
+            s.queue.push(ThumbJob { abs: abs.clone(), variant: variant.clone(), key: key.clone() })
+            true
+        }
+    }
+}
+
+/// Background worker: drains the warm queue one thumbnail at a time.
+pub fn thumbs_worker_loop(move t: Thumbs) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    defer Thumbs.release_handle(move t)
+    while true {
+        let job: Option<ThumbJob> = t.state.with_mutex { mut st =>
+            let popped: Option<ThumbJob> = try { .Some(st.queue.pop()?) } catch {
+                std.NotFound { .. } => .None,
+            }
+            match popped {
+                .Some(j) => {
+                    let _ = st.queued.remove(j.key.clone())
+                    .Some(j)
+                },
+                .None => .None,
+            }
+        }
+        match job {
+            .Some(j) => {
+                let _ = Thumbs.get(t, j.abs, j.variant)
+            },
+            .None => std.time.sleep(std.time.millis(50)),
+        }
+    }
+}
+
+test "thumb variants and extensions match the JS tables" {
+    let tn: ThumbVariant = thumb_variant("tn") ?? ThumbVariant { max: 0, profile: "" }
+    assert tn.max == 160
+    assert tn.profile == "JPEG_TN"
+    let sm: ThumbVariant = thumb_variant("sm") ?? ThumbVariant { max: 0, profile: "" }
+    assert sm.max == 640
+    assert sm.profile == "JPEG_SM"
+    assert thumb_variant("lg") is .None
+    assert is_thumb_ext(".jpg")
+    assert is_thumb_ext(".JPEG")
+    assert is_thumb_ext(".png")
+    assert is_thumb_ext(".gif")
+    assert is_thumb_ext(".bmp")
+    assert !is_thumb_ext(".webp")
+    assert !is_thumb_ext(".svg")
+}
+
+test "thumb key is sha1 hex of path, mtime, size and variant" {
+    let a: str = thumb_key("C:/m/a.jpg", 1700000000000, 1234, "tn")
+    let b: str = thumb_key("C:/m/a.jpg", 1700000000000, 1234, "tn")
+    let c: str = thumb_key("C:/m/a.jpg", 1700000000000, 1234, "sm")
+    let d: str = thumb_key("C:/m/a.jpg", 1700000000001, 1234, "tn")
+    assert a == b
+    assert a != c
+    assert a != d
+    assert a.len() == 40
+}
+
+test "lru eviction removes oldest files until under 90 percent of the cap" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("thumbs")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base: str = dir.path()
+        let t: Thumbs = Thumbs.new(base.clone(), true, 10, "convert")
+        defer Thumbs.release_handle(move t)
+        let names: [str] = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]
+        for i in 0..names.len() {
+            let p: str = std.test.TempDir.join(dir, names[i])?
+            std.sys.Fs.write(p.clone(), Vec.filled<u8>(3 * 1048576, 1))?
+            let ts: std.time.Timestamp = std.time.Timestamp { ns: (1700000000000i64 + i.to_i64() * 1000) * 1000000 }
+            std.sys.Fs.set_times(p, std.sys.FileTime.At { value: ts }, std.sys.FileTime.At { value: ts })?
+        }
+        let before: ThumbStats = Thumbs.stats(t)
+        assert before.files == 4
+        assert before.bytes == 12 * 1048576
+        assert before.max_mb == 10
+        assert before.enabled
+        Thumbs.prune(t)
+        let after: ThumbStats = Thumbs.stats(t)
+        assert after.bytes <= 9 * 1048576
+        assert after.files == 3
+        let a_path: str = std.test.TempDir.join(dir, "a.jpg")?
+        let b_path: str = std.test.TempDir.join(dir, "b.jpg")?
+        let c_path: str = std.test.TempDir.join(dir, "c.jpg")?
+        assert !std.sys.Fs.exists(a_path)?
+        assert std.sys.Fs.exists(b_path)?
+        assert std.sys.Fs.exists(c_path)?
+        Thumbs.clear(t)
+        assert Thumbs.stats(t).files == 0
+    }
+}
+
+test "configure applies cap, clears when disabled and prunes when enabled" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("thumbs-cfg")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base: str = dir.path()
+        let t: Thumbs = Thumbs.new(base.clone(), true, 300, "convert")
+        defer Thumbs.release_handle(move t)
+        let p: str = std.test.TempDir.join(dir, "x.jpg")?
+        std.sys.Fs.write(p.clone(), Vec.filled<u8>(1024, 7))?
+        Thumbs.configure(t, .None, .Some(20))
+        assert Thumbs.stats(t).max_mb == 20
+        assert Thumbs.stats(t).files == 1
+        Thumbs.configure(t, .None, .Some(5))
+        assert Thumbs.stats(t).max_mb == 20
+        Thumbs.configure(t, .Some(false), .None)
+        assert !Thumbs.stats(t).enabled
+        assert Thumbs.stats(t).files == 0
+        assert !std.sys.Fs.exists(p)?
+        Thumbs.configure(t, .Some(true), .None)
+        assert Thumbs.stats(t).enabled
+    }
+}
+
+test "powershell script inlines quoted paths and encodes as utf16le base64" {
+    let script: str = ps_script("C:/it's/a.jpg", "C:/out/x.jpg", 160)
+    assert script.contains(r#"$src = 'C:/it''s/a.jpg'"#)
+    assert script.contains(r#"$out = 'C:/out/x.jpg'"#)
+    assert script.contains(r#"$m = [double]160"#)
+    assert script.contains("BitmapDecoder]::Create")
+    let enc: str = ps_encoded_command("C:/a.jpg", "C:/b.jpg", 640)
+    let enc_bytes: [u8] = enc
+    let bytes: Vec<u8> = std.enc.base64_decode_vec(enc_bytes, std.enc.Base64.Standard) ?? []
+    assert bytes.len() > 100
+    assert bytes[0] == '$'
+    assert bytes[1] == 0
+}
+
+test "stderr detail picks the last non-clixml line and truncates to 200 bytes" {
+    assert ps_error_detail("") == "conversion failed"
+    assert ps_error_detail("<Objs Version=\"1.1\">\n</Objs>") == "conversion failed"
+    assert ps_error_detail("first\n  Out of memory.  \n") == "Out of memory."
+    let long: str = std.text.repeat("x", 300)
+    assert ps_error_detail(long).len() == 200
+}

@@ -108,6 +108,33 @@ pub fn media_type(name: str) -> str {
     "application/octet-stream"
 }
 
+/// DLNA contentFeatures string. `pn` is an explicit profile (None = derive from
+/// the extension, like the JS `profile || DLNA_IMAGE_PN[ext]`); `suppress_pn`
+/// mirrors the JS `profile === false` case (image too large for a profile).
+pub fn dlna_features_profile(name: str, pn: Option<str>, suppress_pn: bool) -> str {
+    let ext: str = path_ext_lower(name)
+    let is_image: bool = classify(name, false) is Kind.Image
+    let chosen: Option<str> = .None
+    if !suppress_pn {
+        match pn {
+            .Some(p) => chosen = .Some(p.clone()),
+            .None => {
+                if ext == ".jpg" || ext == ".jpeg" { chosen = .Some("JPEG_LRG") }
+                else if ext == ".png" { chosen = .Some("PNG_LRG") }
+            },
+        }
+    }
+    let flags: str = if is_image { "00D00000000000000000000000000000" } else { "01700000000000000000000000000000" }
+    if is_image {
+        match chosen {
+            .Some(p) => "DLNA.ORG_PN=${p};DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=${flags}",
+            .None => "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=${flags}",
+        }
+    } else {
+        "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=${flags}"
+    }
+}
+
 fn is_digit_byte(c: u8) -> bool {
     c >= '0' && c <= '9'
 }

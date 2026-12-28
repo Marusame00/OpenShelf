@@ -205,6 +205,43 @@ fn round_half_up(x: f64) -> f64 {
     if x >= 0.0 { (x + 0.5).to_i64().to_f64() } else { (x - 0.5).to_i64().to_f64() }
 }
 
+fn read_u16_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 8) | buf[off + 1].to_u32()
+}
+
+/// Pixel dimensions of a PNG (IHDR) or JPEG (first SOF marker), or None.
+/// Reads at most 256 KiB from the head, like the JS probeImageSize.
+pub fn probe_image_size(abs_path: str) -> Option<(u32, u32)> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(abs_path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf: std.bytes.Bytes = read_region(fd, 0, 262144)
+    let b: [u8] = buf.view_of()
+    if b.len() > 24 && read_u32_be(b, 0) == 0x89504E47 {
+        return .Some((read_u32_be(b, 16), read_u32_be(b, 20)))
+    }
+    if b.len() > 4 && b[0] == 0xFF && b[1] == 0xD8 {
+        let i: u64 = 2
+        while i + 9 < b.len() {
+            if b[i] != 0xFF {
+                i += 1
+                continue
+            }
+            let m: u8 = b[i + 1]
+            if m == 0xFF {
+                i += 1
+                continue
+            }
+            if m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC {
+                return .Some((read_u16_be(b, i + 7), read_u16_be(b, i + 5)))
+            }
+            i += 2 + read_u16_be(b, i + 2).to_u64()
+        }
+    }
+    .None
+}
+
 fn read_vint(buf: [u8], off: u64, include_marker: bool) -> Option<(u64, u64)> {
     if off >= buf.len() { return .None }
     let first: u8 = buf[off]

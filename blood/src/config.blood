@@ -78,14 +78,7 @@ pub fn config_path_from(argv: [str], move env: EnvVars) -> Option<str> {
 }
 
 pub fn default_thumbs_dir(move env: EnvVars) -> str {
-    let home: str = env_non_empty(env.home) ?? ""
-    if is_windows_host() {
-        let base: str = env_non_empty(env.localappdata) ?? path_join(path_join(home, "AppData"), "Local")
-        path_join(path_join(base, "OpenShelf"), "thumbs")
-    } else {
-        let base: str = env_non_empty(env.xdg_cache_home) ?? path_join(home, ".cache")
-        path_join(path_join(base, "OpenShelf"), "thumbs")
-    }
+    path_join(default_data_dir(env), "thumbs")
 }
 
 pub fn default_data_dir(env: EnvVars) -> str {
@@ -193,7 +186,7 @@ pub fn parse_config(argv: [str], move env: EnvVars, cwd: str, config_text: Optio
     let thumbs_explicit: bool = thumbs_dir is .Some(_)
     let resolved_thumbs: str = match thumbs_dir {
         .Some(d) => path_abs(cwd, d),
-        .None => default_thumbs_dir(env),
+        .None => path_join(resolved_data_dir.clone(), "thumbs"),
     }
     if roots.len() == 0 && !help {
         roots.push(ato_root(cwd, cwd))
@@ -291,15 +284,22 @@ test "config file object roots keep their name" {
     assert cfg.roots[0].path == "C:/media/movies"
 }
 
-test "thumbs dir defaults to the per-user cache folder" {
+test "thumbs dir defaults under the OpenShelf-Blood data dir" {
     let env = EnvVars { localappdata: .Some("C:/Users/ada/AppData/Local"), home: .Some("C:/Users/ada") }
     let cfg = parse_config([], move env, "C:/work", .None)?
     assert !cfg.thumbs_dir_explicit
     if is_windows_host() {
-        assert cfg.thumbs_dir == "C:/Users/ada/AppData/Local/OpenShelf/thumbs"
+        assert cfg.thumbs_dir == "C:/Users/ada/AppData/Local/OpenShelf-Blood/thumbs"
     } else {
-        assert cfg.thumbs_dir == "C:/Users/ada/.cache/OpenShelf/thumbs"
+        assert cfg.thumbs_dir == "C:/Users/ada/.local/share/OpenShelf-Blood/thumbs"
     }
+    let env2 = EnvVars {}
+    let cfg2 = parse_config(["--data-dir", "C:/scratch/data"], move env2, "C:/work", .None)?
+    assert cfg2.thumbs_dir == "C:/scratch/data/thumbs"
+    let env3 = EnvVars { thumbs: .Some("C:/custom/thumbs") }
+    let cfg3 = parse_config(["--data-dir", "C:/scratch/data"], move env3, "C:/work", .None)?
+    assert cfg3.thumbs_dir == "C:/custom/thumbs"
+    assert cfg3.thumbs_dir_explicit
 }
 
 test "config path comes from env or flag" {
