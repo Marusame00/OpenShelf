@@ -145,6 +145,9 @@ The same server ported to Blood ships as a separate release,
 | `OpenShelf-Blood-<version>-linux-x64.tar.gz` | Linux x86_64 (experimental) | Extract anywhere and run `./openshelf --root <folder>`. Needs glibc 2.34+; thumbnails need ImageMagick (`convert`, or `OSHELF_MAGICK`). Data folder `~/.local/share/OpenShelf-Blood`. |
 | `OpenShelf-Blood-<version>-macos-arm64.tar.gz` | macOS 15+ Apple silicon (experimental) | Extract, then double-click `Start OpenShelf Blood.command` (opens `http://localhost:8095`; closing the Terminal window stops it). Thumbnails use the built-in `sips`, nothing else to install. Data folder `~/Library/Application Support/OpenShelf-Blood`. No Intel Mac build. |
 
+- The Windows and Linux downloads were rebuilt with Blood 0.0.26 on 2026-12-29
+  (no feature or behaviour changes); the macOS archive is still the original
+  0.0.25 build.
 - The macOS archive is not notarized by Apple, so the first launch is blocked
   by Gatekeeper: open **System Settings → Privacy & Security**, scroll to
   **Security**, click **Open Anyway** next to the message about
@@ -174,11 +177,11 @@ The same server ported to Blood ships as a separate release,
 The `blood/` sources are scanned on every push and pull request by
 [hashgraph-online/blood-scanner](https://github.com/hashgraph-online/blood-scanner)
 v0.12.2. The badge shows whether the workflow passed or failed, not the score.
-For OpenShelf Blood 1.2.2 on the 0.0.26 toolchain (commit `a21f3d9`, scanned
-2026-12-29) the result is **74/100 (C)**, up from 68/100 in 1.2.1: 0 high or
-critical, 5 medium and 3 low findings, gate clear. The 1.2.2 release build
-(0.0.25 toolchain) scored 75/100 with the same 8 findings. Current results are
-on the
+For OpenShelf Blood 1.2.2 on the 0.0.26 toolchain (commit `dd4cad7`, scanned
+2026-12-29) the result is **85/100 (B)**: 0 high or critical, 5 medium and 0 low
+findings, gate clear. The rise from 74/100 came from copying `LICENSE`,
+`README.md` and `SECURITY.md` into `blood/`, not from code changes. Current
+results are on the
 [workflow page](https://github.com/Marusame00/OpenShelf/actions/workflows/blood-scan.yml).
 
 | Finding | Where | What it means |
@@ -186,7 +189,6 @@ on the
 | `PROCESS_EXEC` | `src/thumbs.blood` | Thumbnails are made by running the system image tool (PowerShell/System.Drawing on Windows, `sips` on macOS, ImageMagick elsewhere). By design; tools run from absolute paths with no shell. |
 | `LIBC_BYPASS` (2), `FFI_SELF` | `main.blood`, `src/upnp.blood`, `package.blood` | UDP port 1900 must be shared with Windows' own SSDP service and other discovery daemons on macOS. `std.sys.Net` has no datagram reuse option, so the bind uses a direct socket call. |
 | `UNAUDITED_CRYPTO_USE` | `src/upnp.blood` | SHA-1 only generates the persistent device ID (UDN), not used for security. |
-| `LICENSE_MISSING`, `README_MISSING`, `SECURITY_MD_MISSING` | repo root | Those files live at the repo root, outside the scanned `blood/` folder. |
 
 The score is a static check of the files, not a security audit or a guarantee.
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
