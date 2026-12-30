@@ -1,4 +1,4 @@
-OpenShelf Blood 1.2.1 for macOS (Apple silicon)
+OpenShelf Blood 1.2.2 for macOS (Apple silicon)
 ================================================
 
 WHAT THIS IS
@@ -10,7 +10,7 @@ Node.js and no other software installed.
 
 WHICH DOWNLOAD DO I NEED?
 - Apple silicon Mac (M1, M2, M3, M4 or newer): use
-  OpenShelf-Blood-1.2.1-macos-arm64.tar.gz (this archive).
+  OpenShelf-Blood-1.2.2-macos-arm64.tar.gz (this archive).
 - Intel Mac: not supported by this build. Blood 0.0.25 has no Intel macOS
   toolchain, so there is no Intel download.
 
@@ -18,7 +18,7 @@ Requires macOS 15 (Sequoia) or later on Apple silicon.
 
 HOW TO EXTRACT
 Double-click the .tar.gz file in Finder. macOS expands it into a folder
-named OpenShelf-Blood-1.2.1-macos-arm64. Keep all files in that folder
+named OpenShelf-Blood-1.2.2-macos-arm64. Keep all files in that folder
 together (openshelf, public, this file, and "Start OpenShelf Blood.command").
 You can move the folder anywhere, for example your Applications folder or
 your home folder.
@@ -89,7 +89,7 @@ approve the new copy in System Settings > Privacy & Security again.
 STARTING FROM TERMINAL (OPTIONAL)
 Open Terminal, go to the folder (replace the path with your own; keep the
 quotes if the path has spaces):
-  cd "/Users/yourname/Downloads/OpenShelf-Blood-1.2.1-macos-arm64"
+  cd "/Users/yourname/Downloads/OpenShelf-Blood-1.2.2-macos-arm64"
   ./openshelf --root "/Users/yourname/Movies"
 Useful flags: --root <folder> (repeatable), --port <n> (default 8095),
 --data-dir <folder>, --thumbs-dir <folder>, --help.

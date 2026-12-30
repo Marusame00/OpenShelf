@@ -9,7 +9,7 @@ Only the latest release of each build receives fixes:
 | Build | Latest release |
 |---|---|
 | Node.js (`v1.2.0`) | https://github.com/Marusame00/OpenShelf/releases/tag/v1.2.0 |
-| OpenShelf Blood (`blood-v1.2.1`) | https://github.com/Marusame00/OpenShelf/releases/tag/blood-v1.2.1 |
+| OpenShelf Blood (`blood-v1.2.2`) | https://github.com/Marusame00/OpenShelf/releases/tag/blood-v1.2.2 |
 
 Older releases and unreleased commits are not supported.
 
