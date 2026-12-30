@@ -11,4 +11,5 @@ Hardening release from a static blood-scanner review; no exploitable vulnerabili
 - SSDP bind capabilities are scoped and documented; the stable UDN keeps SHA-1 and is pinned by a test.
 - Blood toolchain pinned to 0.0.25 and the compiler's `.blood/` store is git-ignored.
 - blood-scanner score 75/100, up from 68/100, with no high or critical findings.
+- Downloads rebuilt with Blood 0.0.26 on 2026-12-29; no feature or behaviour changes.
 - The Node.js OpenShelf version is unchanged at 1.2.0.
