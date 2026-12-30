@@ -165,6 +165,28 @@ The same server ported to Blood ships as a separate release,
 - The builds are unsigned, so Windows SmartScreen may show "Windows protected
   your PC" on first run: **More info → Run anyway**.
 
+#### Security scan
+
+[![Blood scan](https://github.com/Marusame00/OpenShelf/actions/workflows/blood-scan.yml/badge.svg)](https://github.com/Marusame00/OpenShelf/actions/workflows/blood-scan.yml)
+
+The `blood/` sources are scanned on every push and pull request by
+[hashgraph-online/blood-scanner](https://github.com/hashgraph-online/blood-scanner)
+v0.12.2. The badge shows whether the workflow passed or failed, not the score.
+For OpenShelf Blood 1.2.2 (scanned 2026-12-29) the result is **75/100 (C)**,
+up from 68/100 in 1.2.1: 0 high or critical, 5 medium and 3 low findings, gate
+clear. Current results are on the
+[workflow page](https://github.com/Marusame00/OpenShelf/actions/workflows/blood-scan.yml).
+
+| Finding | Where | What it means |
+|---|---|---|
+| `PROCESS_EXEC` | `src/thumbs.blood` | Thumbnails are made by running the system image tool (PowerShell/System.Drawing on Windows, `sips` on macOS, ImageMagick elsewhere). By design; tools run from absolute paths with no shell. |
+| `LIBC_BYPASS` (2), `FFI_SELF` | `main.blood`, `src/upnp.blood`, `package.blood` | UDP port 1900 must be shared with Windows' own SSDP service and other discovery daemons on macOS. `std.sys.Net` has no datagram reuse option, so the bind uses a direct socket call. |
+| `UNAUDITED_CRYPTO_USE` | `src/upnp.blood` | SHA-1 only generates the persistent device ID (UDN), not used for security. |
+| `LICENSE_MISSING`, `README_MISSING`, `SECURITY_MD_MISSING` | repo root | Those files live at the repo root, outside the scanned `blood/` folder. |
+
+The score is a static check of the files, not a security audit or a guarantee.
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
 ## Quick start
 
 **Windows:** run `OpenShelf-<version>-setup-win-x64.exe` from the [OpenShelf v1.2.0 release](https://github.com/Marusame00/OpenShelf/releases/tag/v1.2.0) and launch **OpenShelf** from the Start Menu — no console, no Node install. Running from source instead: double-click `start.bat`, which opens the web UI and serves your library; `stop.bat` force-closes it. Add folders with **+ Folder** in the sidebar, or list them in `openshelf.config.json` (copy the example first).
