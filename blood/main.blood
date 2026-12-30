@@ -27,6 +27,30 @@ fn dir_exists(p: str) -> bool needs { std.sys.Fs } {
     st.kind is std.sys.FileKind.Dir
 }
 
+/// Resolve a bare tool name to an absolute path once at startup, so a child
+/// process is never looked up through PATH (which may hold relative entries)
+/// later. Names with a path separator are used as given; an unresolved bare
+/// name becomes an absolute path that does not exist, so the spawn fails
+/// instead of searching PATH.
+fn resolve_tool(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if name.contains("/") || name.contains("\\") { return name.clone() }
+    match std.sys.which(name.clone(), std.sys.WhichMode.BinaryOnly) {
+        .Some(p) => p,
+        .None => if is_windows_host() { "C:/openshelf-missing-tools/${name}" } else { "/openshelf-missing-tools/${name}" },
+    }
+}
+
+/// Absolute path to the in-box Windows PowerShell, built from SystemRoot so it
+/// never resolves through PATH. Falls back to C:\Windows when SystemRoot is
+/// missing or not absolute.
+fn windows_powershell_path() -> str needs { std.sys.Env } {
+    let root: str = match std.sys.Env.var("SystemRoot") {
+        .Some(v) => if std.path.is_abs_in(std.path.PathFlavor.Windows, v.clone()) { v } else { "C:\\Windows" },
+        .None => "C:\\Windows",
+    }
+    path_join(root, "System32/WindowsPowerShell/v1.0/powershell.exe")
+}
+
 fn resolve_public_dir(cwd: str) -> str needs { std.sys.Fs, std.sys.Process } {
     let c0: str = path_join(cwd, "blood/public")
     if dir_exists(c0) { return c0 }
@@ -78,11 +102,16 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
                 .None => {},
             }
         }
-        let magick: str = match std.sys.Env.var("OSHELF_MAGICK") {
-            .Some(v) => v,
-            .None => if is_macos_host() { "sips" } else { "convert" },
+        let magick: str = if is_windows_host() {
+            windows_powershell_path()
+        } else {
+            match std.sys.Env.var("OSHELF_MAGICK") {
+                .Some(v) => resolve_tool(v),
+                .None => if is_macos_host() { "/usr/bin/sips" } else { resolve_tool("convert") },
+            }
         }
         let thumbs: Thumbs = Thumbs.new(cfg.thumbs_dir.clone(), store.thumbs_enabled, store.thumbs_max_mb, magick)
+        Thumbs.drop_legacy_keys(thumbs)
         let (upnp_ctx, upnp_thread): (Option<UpnpCtx>, Option<std.sys.Thread<()>>) = if cfg.upnp {
             let hostname: str = std.sys.Env.var("COMPUTERNAME") ?? std.sys.Env.var("HOSTNAME") ?? std.sys.Env.var("HOST") ?? ""
             let peers_raw: str = std.sys.Env.var("OSHELF_PEERS") ?? ""
@@ -160,4 +189,14 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Fs, s
 test "package loads" {
     let n: u64 = 1
     assert n + 1 == 2
+}
+
+test "resolve_tool keeps explicit paths and never leaves a bare name for PATH search" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        assert resolve_tool("/usr/bin/sips") == "/usr/bin/sips"
+        assert resolve_tool("C:/Tools/convert.exe") == "C:/Tools/convert.exe"
+        let missing: str = resolve_tool("openshelf-no-such-tool-xyz")
+        assert missing != "openshelf-no-such-tool-xyz"
+        assert path_is_abs(missing)
+    }
 }

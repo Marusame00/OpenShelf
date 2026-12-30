@@ -97,10 +97,43 @@ pub fn Thumbs.is_enabled(t: Thumbs) -> bool {
     t.state.with_mutex { st => st.enabled }
 }
 
+/// Cache key: two seeded xxHash64 digests (128 bits) of path, mtime, size and
+/// variant. This names a cache file, not a security boundary, so a fast
+/// non-cryptographic hash is enough.
 fn thumb_key(abs: str, mtime_ms: i64, size: u64, variant: str) -> str {
     let seed: str = "${abs}|${mtime_ms}|${size}|${variant}"
-    let digest: [u8; 20] = std.crypto.sha1(std.bytes.of_str(seed))
-    std.enc.hex_str(digest)
+    let bytes: [u8] = std.bytes.of_str(seed)
+    let lo: u64 = std.hash.xxh64(bytes, 0u64)
+    let hi: u64 = std.hash.xxh64(bytes, 0x9E3779B97F4A7C15u64)
+    "${std.text.fmt_hex_u64(lo, 16)}${std.text.fmt_hex_u64(hi, 16)}"
+}
+
+/// 1.2.1 and earlier named cache files with a 40-hex SHA-1 key. The key is now
+/// a 32-hex xxHash pair; drop the old files once at startup so they do not
+/// linger in the cache folder. Thumbnails are regenerated on demand.
+fn is_legacy_thumb_name(name: str) -> bool {
+    if !name.ends_with(".jpg") { return false }
+    let stem: str = name[0..name.len() - 4]
+    if stem.len() != 40 { return false }
+    let bytes: [u8] = stem
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        let hex: bool = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !hex { return false }
+    }
+    true
+}
+
+pub fn Thumbs.drop_legacy_keys(t: Thumbs) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(t.dir)? } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if is_legacy_thumb_name(name.clone()) {
+            remove_quiet(path_join(t.dir.clone(), name))
+        }
+    }
 }
 
 fn stat_file(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
@@ -249,6 +282,9 @@ pub fn Thumbs.get(t: Thumbs, abs: str, variant_key: str) -> Option<str> needs { 
         .None => return .None,
     }
     if !is_thumb_ext(path_ext_lower(abs)) { return .None }
+    // The converter receives this path as an argv entry; an absolute path can
+    // never be mistaken for a command-line option.
+    if !path_is_abs(abs.clone()) { return .None }
     let real: str = try { std.sys.Fs.resolve(abs)? } catch {
         std.sys.IoError { .. } => return .None,
     }
@@ -326,6 +362,8 @@ fn rename_into(tmp: str, out: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     false
 }
 
+/// PowerShell single-quoted string escaping: doubling `'` is the only escape
+/// a single-quoted literal needs, so `$`, backticks and newlines stay literal.
 fn ps_quote(s: str) -> str {
     s.replace("'", "''")
 }
@@ -446,17 +484,32 @@ pub fn sips_argv(src: str, out: str, max: u64, shrink: bool) -> Vec<str> {
     args
 }
 
-fn sips_needs_shrink(src: str, max: u64) -> bool needs { std.sys.Process } {
-    let probe: std.sys.Command = std.sys.command("sips")
+/// The only place OpenShelf starts a child process: the thumbnail converter
+/// (PowerShell on Windows, sips on macOS, ImageMagick on Linux). The program
+/// path is resolved to an absolute path at startup, arguments are passed as an
+/// argv list (never through a shell), and untrusted file names are single-
+/// quoted for PowerShell or passed as absolute paths that cannot look like
+/// options.
+fn run_tool(cmd: std.sys.Command) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    try {
+        .Ok(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => .Err(ps_error_detail(output.stderr)),
+        std.sys.IoError { .. } => .Err("conversion failed"),
+    }
+}
+
+fn sips_needs_shrink(tool: str, src: str, max: u64) -> bool needs { std.sys.Process } {
+    let probe: std.sys.Command = std.sys.command(tool.clone())
     std.sys.arg(mut probe, "-g")
     std.sys.arg(mut probe, "pixelWidth")
     std.sys.arg(mut probe, "-g")
     std.sys.arg(mut probe, "pixelHeight")
     std.sys.arg(mut probe, src.clone())
     std.sys.timeout(mut probe, 30000000000)
-    let out: std.sys.Output = try { std.sys.Process.run(probe)? } catch {
-        std.sys.Nonzero { .. } => return true,
-        std.sys.IoError { .. } => return true,
+    let out: std.sys.Output = match run_tool(probe) {
+        .Ok(o) => o,
+        .Err(_) => return true,
     }
     let text: str = out.stdout.clone()
     let w: u64 = parse_sips_dim(text.clone(), "pixelWidth") ?? max
@@ -466,16 +519,16 @@ fn sips_needs_shrink(src: str, max: u64) -> bool needs { std.sys.Process } {
 
 fn convert(t: Thumbs, src: str, out: str, max: u64) -> Result<(), str> needs { std.sys.Process } {
     let cmd: std.sys.Command = if is_windows_host() {
-        let c: std.sys.Command = std.sys.command("powershell.exe")
+        let c: std.sys.Command = std.sys.command(t.magick.clone())
         std.sys.arg(mut c, "-NoProfile")
         std.sys.arg(mut c, "-NonInteractive")
         std.sys.arg(mut c, "-EncodedCommand")
         std.sys.arg(mut c, ps_encoded_command(src, out, max))
         c
     } else if is_macos_host() && is_sips_tool(t.magick.clone()) {
-        let shrink: bool = sips_needs_shrink(src.clone(), max)
+        let shrink: bool = sips_needs_shrink(t.magick.clone(), src.clone(), max)
         let args: Vec<str> = sips_argv(src.clone(), out.clone(), max, shrink)
-        let c: std.sys.Command = std.sys.command("sips")
+        let c: std.sys.Command = std.sys.command(t.magick.clone())
         for i in 0..args.len() {
             std.sys.arg(mut c, args[i].clone())
         }
@@ -493,12 +546,9 @@ fn convert(t: Thumbs, src: str, out: str, max: u64) -> Result<(), str> needs { s
         c
     }
     std.sys.timeout(mut cmd, 30000000000)
-    try {
-        let _out: std.sys.Output = std.sys.Process.run(cmd)?
-        .Ok(())
-    } catch {
-        std.sys.Nonzero { output } => .Err(ps_error_detail(output.stderr)),
-        std.sys.IoError { .. } => .Err("conversion failed"),
+    match run_tool(cmd) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
     }
 }
 
@@ -570,15 +620,47 @@ test "thumb variants and extensions match the JS tables" {
     assert !is_thumb_ext(".svg")
 }
 
-test "thumb key is sha1 hex of path, mtime, size and variant" {
+test "thumb key is a 128-bit xxhash hex of path, mtime, size and variant" {
     let a: str = thumb_key("C:/m/a.jpg", 1700000000000, 1234, "tn")
     let b: str = thumb_key("C:/m/a.jpg", 1700000000000, 1234, "tn")
     let c: str = thumb_key("C:/m/a.jpg", 1700000000000, 1234, "sm")
     let d: str = thumb_key("C:/m/a.jpg", 1700000000001, 1234, "tn")
+    let e: str = thumb_key("C:/m/a.jpg", 1700000000000, 1235, "tn")
+    let f: str = thumb_key("C:/m/b.jpg", 1700000000000, 1234, "tn")
     assert a == b
     assert a != c
     assert a != d
-    assert a.len() == 40
+    assert a != e
+    assert a != f
+    assert a.len() == 32
+    let bytes: [u8] = a
+    for i in 0..bytes.len() {
+        let ch: u8 = bytes[i]
+        assert (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+    }
+}
+
+test "legacy 40-hex sha1 cache names are recognised and dropped" {
+    assert is_legacy_thumb_name("0123456789abcdef0123456789abcdef01234567.jpg")
+    assert is_legacy_thumb_name("0123456789ABCDEF0123456789abcdef01234567.jpg")
+    assert !is_legacy_thumb_name("0123456789abcdef0123456789abcdef.jpg")
+    assert !is_legacy_thumb_name("0123456789abcdef0123456789abcdef01234567.png")
+    assert !is_legacy_thumb_name("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.jpg")
+    assert !is_legacy_thumb_name("0123456789abcdef0123456789abcdef0123456.jpg")
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir = std.test.TempDir.with_prefix("thumbs-legacy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let base: str = dir.path()
+        let t: Thumbs = Thumbs.new(base.clone(), true, 300, "convert")
+        defer Thumbs.release_handle(move t)
+        let old: str = std.test.TempDir.join(dir, "0123456789abcdef0123456789abcdef01234567.jpg")?
+        let cur: str = std.test.TempDir.join(dir, "0123456789abcdef0123456789abcdef.jpg")?
+        std.sys.Fs.write(old.clone(), Vec.filled<u8>(16, 1))?
+        std.sys.Fs.write(cur.clone(), Vec.filled<u8>(16, 1))?
+        Thumbs.drop_legacy_keys(t)
+        assert !std.sys.Fs.exists(old)?
+        assert std.sys.Fs.exists(cur)?
+    }
 }
 
 test "lru eviction removes oldest files until under 90 percent of the cap" {
@@ -650,6 +732,16 @@ test "powershell script inlines quoted paths and encodes as utf16le base64" {
     assert bytes.len() > 100
     assert bytes[0] == '$'
     assert bytes[1] == 0
+}
+
+test "hostile file names stay inside the powershell single-quoted literal" {
+    let hostile: str = "C:/m/a' + (calc) + '\n$(Start-Process calc)\n`.jpg"
+    let script: str = ps_script(hostile, "C:/out/x.jpg", 160)
+    let quoted: str = ps_quote(hostile)
+    assert quoted == "C:/m/a'' + (calc) + ''\n$(Start-Process calc)\n`.jpg"
+    // Every quote in the path is doubled, so no single quote closes the literal early.
+    assert script.contains(std.text.concat("$$src = '", std.text.concat(quoted, "'")))
+    assert script.contains("$$out = 'C:/out/x.jpg'")
 }
 
 test "sips args shrink only when needed and parse dimensions" {
