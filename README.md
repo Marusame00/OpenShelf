@@ -174,9 +174,11 @@ The same server ported to Blood ships as a separate release,
 The `blood/` sources are scanned on every push and pull request by
 [hashgraph-online/blood-scanner](https://github.com/hashgraph-online/blood-scanner)
 v0.12.2. The badge shows whether the workflow passed or failed, not the score.
-For OpenShelf Blood 1.2.2 (scanned 2026-12-29) the result is **75/100 (C)**,
-up from 68/100 in 1.2.1: 0 high or critical, 5 medium and 3 low findings, gate
-clear. Current results are on the
+For OpenShelf Blood 1.2.2 on the 0.0.26 toolchain (commit `a21f3d9`, scanned
+2026-12-29) the result is **74/100 (C)**, up from 68/100 in 1.2.1: 0 high or
+critical, 5 medium and 3 low findings, gate clear. The 1.2.2 release build
+(0.0.25 toolchain) scored 75/100 with the same 8 findings. Current results are
+on the
 [workflow page](https://github.com/Marusame00/OpenShelf/actions/workflows/blood-scan.yml).
 
 | Finding | Where | What it means |
