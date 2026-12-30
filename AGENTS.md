@@ -67,7 +67,7 @@ sources in `blood/src/*.blood`, UI in `blood/public/`). It is a separate build
 from the Node server and shares only `public/` assets and the packaging scripts
 in `build/`.
 
-Toolchain: Blood **0.0.25** (`blood --version`). Windows needs Clang 16+,
+Toolchain: Blood **0.0.26** (`blood --version`). Windows needs Clang 16+,
 `lld-link`, the MSVC C++ libraries and the Windows SDK; if the linker reports
 `could not open 'msvcrt.lib'`, point `LIB` (and `INCLUDE`) at the VS Build Tools
 and Windows SDK `lib` folders. On this machine Blood is at
@@ -85,7 +85,7 @@ blood build --release -o openshelf   # what the Linux CI builds
 ```
 
 `blood/package.lock` pins every dependency (`http`, `image`, `html`, `schedule`,
-`tls`, `tls.io`) to `anomalyco/blood` commit `427981f4` (tag `v0.0.25`). Bump it
+`tls`, `tls.io`) to `anomalyco/blood` commit `5e39bf1d` (tag `v0.0.26`). Bump it
 with `blood pkg update` when moving the toolchain, and keep `version:` in
 `package.blood` in step with the release tag — the Linux/macOS workflows read it
 with `sed` to name the archives.

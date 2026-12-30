@@ -331,7 +331,7 @@ experimental and built in CI by `.github/workflows/blood-linux.yml` and
 `.github/workflows/blood-macos.yml`):
 
 ```sh
-cd blood && blood build            # -> blood/openshelf.exe (Blood 0.0.25 toolchain)
+cd blood && blood build            # -> blood/openshelf.exe (Blood 0.0.26 toolchain)
 blood test --engine vm             # pure tests (disk tests need native)
 ```
 

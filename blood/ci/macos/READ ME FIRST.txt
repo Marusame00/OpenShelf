@@ -11,7 +11,7 @@ Node.js and no other software installed.
 WHICH DOWNLOAD DO I NEED?
 - Apple silicon Mac (M1, M2, M3, M4 or newer): use
   OpenShelf-Blood-1.2.2-macos-arm64.tar.gz (this archive).
-- Intel Mac: not supported by this build. Blood 0.0.25 has no Intel macOS
+- Intel Mac: not supported by this build. Blood 0.0.26 has no Intel macOS
   toolchain, so there is no Intel download.
 
 Requires macOS 15 (Sequoia) or later on Apple silicon.
