@@ -13,7 +13,7 @@
 ;     uninstaller. If the copy fails the JS version is left installed.
 
 #define AppName "OpenShelf Blood"
-#define AppVersion "1.2.3"
+#define AppVersion "1.2.2"
 #define AppPublisher "Marusame00"
 #define AppUrl "https://github.com/Marusame00/OpenShelf"
 #define AppExe "OpenShelf Blood.exe"
