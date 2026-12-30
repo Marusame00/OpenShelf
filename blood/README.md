@@ -4,11 +4,11 @@ A lightweight, self-hosted media server that **serves your media files exactly a
 
 Barebones by default, with one optional extra: a small on-disk thumbnail cache so photo previews work on clients like the Xbox. Turn it off and OpenShelf is back to serving bytes and nothing else.
 
-![OpenShelf web UI: library sidebar with per-folder sorts and the thumbnail cache controls, and a folder listing with type, size and date](docs/screenshot.png)
+![OpenShelf web UI: library sidebar with per-folder sorts and the thumbnail cache controls, and a folder listing with type, size and date](../docs/screenshot.png)
 
 *OpenShelf — Node.js version (blue theme).*
 
-![OpenShelf Blood web UI: red/black theme with library sidebar, sort controls, thumbnail cache settings and a folder listing with type, size and date](docs/screenshot-blood.png)
+![OpenShelf Blood web UI: red/black theme with library sidebar, sort controls, thumbnail cache settings and a folder listing with type, size and date](../docs/screenshot-blood.png)
 
 *OpenShelf Blood — native version written in Blood (red/black theme).*
 
