@@ -540,6 +540,9 @@ pub fn lan_ip() -> str needs { std.sys.Net } {
 
 /// Stable, JS-distinct UDN: sha1 of "openshelf-blood:" + hostname, shaped like
 /// the JS one (`uuid:openshelf-...`) so both servers can coexist on one LAN.
+/// SHA-1 is kept only because the UDN is a persistent identifier: changing the
+/// hash would change every existing install's UDN and make UPnP clients treat
+/// the server as a new device. It is not used for security.
 pub fn stable_udn(hostname: str) -> str {
     let host: str = if hostname.len() > 0 { hostname } else { "standalone" }
     let seed: str = "openshelf-blood:${host}"
@@ -582,36 +585,6 @@ struct SsdpArg {
 pub shareable extern service Ws2Bind {
     @target(os: "windows")
     priv fn bind(sock: u64, addr: std.os.SockAddrIn, len: i32) -> i32 = "bind";
-}
-
-fn bind_udp_reuse(fd: std.os.Fd, addr: std.sys.SocketAddr) -> bool needs { std.os.Libc, Ws2Bind } {
-    let opt_ok: bool = try {
-        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
-        true
-    } catch {
-        std.os.Errno { .. } => false,
-    }
-    if !opt_ok { return false }
-    if is_macos_host() {
-        let _ = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?; true } catch {
-            std.os.Errno { .. } => false,
-        }
-    }
-    match std.os.target() {
-        .Windows => {
-            let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
-            let res: Option<bool> = std.os.with_win32_socket<bool>(fd.borrow(), { sock => Ws2Bind.bind(sock, sin, namelen.to_i32()) == 0 })
-            res ?? false
-        },
-        .Linux | .MacOs | .Wasm => {
-            try {
-                std.os.bind(fd, addr)?
-                true
-            } catch {
-                std.os.Errno { .. } => false,
-            }
-        },
-    }
 }
 
 fn upnp_now_ms() -> u64 needs { std.sys.Clock } {
@@ -681,6 +654,11 @@ fn ssdp_loop(move a: SsdpArg) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio 
     }
 }
 
+/// `std.os.Libc` and `Ws2Bind` are needed only for the SSDP bind below: UDP 1900
+/// must be shared with Windows' SSDP service (SO_REUSEADDR plus a direct Winsock
+/// bind, because std.sys.Net.bind sets SO_EXCLUSIVEADDRUSE on Windows) and with
+/// other discovery daemons on macOS (SO_REUSEPORT). std.sys has no datagram
+/// reuse option, so these two capabilities stay scoped to this setup path.
 pub fn setup_upnp(port: u16, hostname: str, peers_raw: str, debug: bool) -> Option<UpnpSetup> needs { std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Stdio, std.os.Libc, Ws2Bind } {
     let lan: str = lan_ip()
     let udn: str = stable_udn(hostname)
@@ -698,7 +676,36 @@ pub fn setup_upnp(port: u16, hostname: str, peers_raw: str, debug: bool) -> Opti
     } else {
         std.sys.SocketAddr.v4(lan_addr, SSDP_PORT)
     }
-    let bound: bool = bind_udp_reuse(fd, bind_addr)
+    let opt_ok: bool = try {
+        std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let bound: bool = if !opt_ok {
+        false
+    } else {
+        if is_macos_host() {
+            let _ = try { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?; true } catch {
+                std.os.Errno { .. } => false,
+            }
+        }
+        match std.os.target() {
+            .Windows => {
+                let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(bind_addr)
+                let res: Option<bool> = std.os.with_win32_socket<bool>(fd.borrow(), { sock => Ws2Bind.bind(sock, sin, namelen.to_i32()) == 0 })
+                res ?? false
+            },
+            .Linux | .MacOs | .Wasm => {
+                try {
+                    std.os.bind(fd, bind_addr)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false,
+                }
+            },
+        }
+    }
     if bound {
         let group: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(SSDP_ADDR) ?? std.sys.Ipv4Addr.LOCALHOST
         let _ = try { std.sys.Net.join_multicast_v4(fd, group, lan_addr)?; true } catch { std.sys.IoError { .. } => false }
@@ -992,10 +999,9 @@ test "udn is stable, prefixed and distinct from the JS seed" {
     assert a != c
     assert a.starts_with("uuid:openshelf-blood-")
     assert a.len() == "uuid:openshelf-blood-".len() + 36
-    let fallback: str = stable_udn("")
-    assert fallback.starts_with("uuid:openshelf-blood-")
-    let js_seed: [u8; 20] = std.crypto.sha1(std.bytes.of_str("openshelf:DESKTOP-ABC"))
-    let js_hex: str = std.enc.hex_str(js_seed)
-    let js_udn: str = "uuid:openshelf-${js_hex[0..8]}-${js_hex[8..12]}-${js_hex[12..16]}-${js_hex[16..20]}-${js_hex[20..32]}"
-    assert a != js_udn
+    // Golden values: the Blood UDN must not change across upgrades, and the JS
+    // server's UDN for the same hostname must stay different.
+    assert a == "uuid:openshelf-blood-92debdb7-1d49-a500-878a-209c4d1dd189"
+    assert stable_udn("") == "uuid:openshelf-blood-d5e683bf-9872-2760-5183-507f9bacfdf3"
+    assert a != "uuid:openshelf-5dfe12b3-3eb5-5105-62a6-37cd697a8931"
 }

@@ -15,5 +15,8 @@ Package {
         Grant { via: ["http", "tls"], caps: [.Fs] }
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
+    // Only for the Windows SSDP bind (src/upnp.blood): std.sys.Net.bind sets
+    // SO_EXCLUSIVEADDRUSE, which stops sharing UDP 1900 with Windows' SSDP
+    // service. No other native code is used.
     ffi: Ffi { symbols: ["bind"] }
 }
