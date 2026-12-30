@@ -3,9 +3,19 @@ name: Blood Linux
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
+      - 'blood-*'
     paths:
       - 'blood/**'
+      - '!blood/**/*.md'
+      - '!blood/**/*.txt'
+      - '!blood/LICENSE'
       - '.github/workflows/blood-linux.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
