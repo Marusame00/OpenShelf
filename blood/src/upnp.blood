@@ -201,7 +201,7 @@ pub fn device_xml(udn: str) -> str {
 <manufacturer>OpenShelf</manufacturer>
 <modelDescription>Self-hosted media server - direct streaming, per-folder sort memory</modelDescription>
 <modelName>OpenShelf Blood</modelName>
-<modelNumber>1.2.2</modelNumber>
+<modelNumber>1.2.3</modelNumber>
 <UDN>${udn}</UDN>
 <serviceList>
 <service><serviceType>${CONTENT_DIR}</serviceType><serviceId>urn:upnp-org:serviceId:ContentDirectory</serviceId><SCPDURL>/upnp/scpd.xml</SCPDURL><controlURL>/upnp/control</controlURL><eventSubURL>/upnp/event</eventSubURL></service>
@@ -553,7 +553,7 @@ pub fn stable_udn(hostname: str) -> str {
 
 pub fn server_header() -> str {
     let plat: str = if is_windows_host() { "win32" } else if is_macos_host() { "darwin" } else { "linux" }
-    "${plat}/1.0 UPnP/1.1 OpenShelf/1.2.2"
+    "${plat}/1.0 UPnP/1.1 OpenShelf/1.2.3"
 }
 
 pub fn parse_peers(raw: str) -> Vec<str> {
@@ -868,13 +868,13 @@ test "ssdp answers every JS search target and builds the matching USN" {
 test "ssdp reply and announce text carry the JS headers" {
     let udn: str = "uuid:openshelf-blood-12345678-1234-1234-1234-123456789012"
     let date: str = "Sun, 27 Dec 2026 18:00:00 GMT"
-    let reply: str = ssdp_reply_text("ssdp:all", udn, "http://192.168.0.11:8095", date, "win32/1.0 UPnP/1.1 OpenShelf/1.2.2")
+    let reply: str = ssdp_reply_text("ssdp:all", udn, "http://192.168.0.11:8095", date, "win32/1.0 UPnP/1.1 OpenShelf/1.2.3")
     assert reply.starts_with("HTTP/1.1 200 OK\r\n")
     assert reply.contains("\r\nCACHE-CONTROL: max-age=1800\r\n")
     assert reply.contains("\r\nDATE: ${date}\r\n")
     assert reply.contains("\r\nEXT:\r\n")
     assert reply.contains("\r\nLOCATION: http://192.168.0.11:8095/upnp/device.xml\r\n")
-    assert reply.contains("\r\nSERVER: win32/1.0 UPnP/1.1 OpenShelf/1.2.2\r\n")
+    assert reply.contains("\r\nSERVER: win32/1.0 UPnP/1.1 OpenShelf/1.2.3\r\n")
     assert reply.contains("\r\nST: ssdp:all\r\n")
     assert reply.contains("\r\nUSN: ${udn}::${DEVICE_TYPE}\r\n")
     assert reply.contains("\r\nBOOTID.UPNP.ORG: 1\r\n\r\n")

@@ -2,7 +2,7 @@
 /// pkg/http's TLS and cryptography are early pre-alpha and unaudited; this build is LAN-only.
 Package {
     name: "openshelf"
-    version: "1.2.2"
+    version: "1.2.3"
     toolchain: "0.0.26"
     entry: "openshelf.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
