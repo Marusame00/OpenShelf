@@ -11,12 +11,12 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: '0.0.25'
-  BLOOD_SHA256: 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566'
+  BLOOD_VERSION: '0.0.26'
+  BLOOD_SHA256: 'd057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028'
 
 jobs:
   macos-arm64:
-    # Apple silicon runner; Blood 0.0.25 ships a macos-arm64 toolchain only
+    # Apple silicon runner; Blood 0.0.26 ships a macos-arm64 toolchain only
     # (Intel macOS is cross-compile only upstream).
     runs-on: macos-15
     steps:
