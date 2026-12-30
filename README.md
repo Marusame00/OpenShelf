@@ -145,9 +145,8 @@ The same server ported to Blood ships as a separate release,
 | `OpenShelf-Blood-<version>-linux-x64.tar.gz` | Linux x86_64 (experimental) | Extract anywhere and run `./openshelf --root <folder>`. Needs glibc 2.34+; thumbnails need ImageMagick (`convert`, or `OSHELF_MAGICK`). Data folder `~/.local/share/OpenShelf-Blood`. |
 | `OpenShelf-Blood-<version>-macos-arm64.tar.gz` | macOS 15+ Apple silicon (experimental) | Extract, then double-click `Start OpenShelf Blood.command` (opens `http://localhost:8095`; closing the Terminal window stops it). Thumbnails use the built-in `sips`, nothing else to install. Data folder `~/Library/Application Support/OpenShelf-Blood`. No Intel Mac build. |
 
-- The Windows and Linux downloads were rebuilt with Blood 0.0.26 on 2026-12-29
-  (no feature or behaviour changes); the macOS archive is still the original
-  0.0.25 build.
+- All four downloads were rebuilt with Blood 0.0.26 on 2026-12-29 (no feature
+  or behaviour changes).
 - The macOS archive is not notarized by Apple, so the first launch is blocked
   by Gatekeeper: open **System Settings → Privacy & Security**, scroll to
   **Security**, click **Open Anyway** next to the message about
